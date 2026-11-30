@@ -566,6 +566,22 @@ class Payneteasy
      */
     private function getPayUrl()
     {
+        // The card is taken into memory and the stored copy of the order is masked first,
+        // before anything else can fail: it keeps the last four digits and no CVV.
+        $payneteasy_card_number       = $this->order_info['payment_info']['card_number']??'';
+        $payneteasy_card_expiry_month = $this->order_info['payment_info']['expiry_month']??'';
+        $payneteasy_card_expiry_year  = $this->order_info['payment_info']['expiry_year']??'';
+        $payneteasy_card_name         = $this->order_info['payment_info']['cardholder_name']??'';
+        $payneteasy_card_cvv          = $this->order_info['payment_info']['cvv2']??'';
+
+        if ($payneteasy_card_number !== '' || $payneteasy_card_cvv !== '') {
+            $digits = preg_replace('/\D/', '', (string) $payneteasy_card_number);
+            fn_update_order_payment_info($this->order_id, [
+                'card_number' => $digits === '' ? '' : str_repeat('X', max(strlen($digits) - 4, 0)) . substr($digits, -4),
+                'cvv2' => '',
+            ]);
+        }
+
         $amount = $this->getAmount();
         $return_url = $this->getReturnUrl();
 
@@ -579,12 +595,6 @@ class Payneteasy
         $this->order_info['payment_info']['paynet_currency'] = $this->getCurrency();
         $this->order_info['payment_info']['paynet_base_total'] = number_format((float) $this->order_info['total'], 2, '.', '');
 
-        $payneteasy_card_number       = $this->order_info['payment_info']['card_number']??'';
-        $payneteasy_card_expiry_month = $this->order_info['payment_info']['expiry_month']??'';
-        $payneteasy_card_expiry_year  = $this->order_info['payment_info']['expiry_year']??'';
-        $payneteasy_card_name         = $this->order_info['payment_info']['cardholder_name']??'';
-        $payneteasy_card_cvv          = $this->order_info['payment_info']['cvv2']??'';
-
         $card_data = [
             'credit_card_number' => $payneteasy_card_number??'',
             'card_printed_name' => $payneteasy_card_name??'',
@@ -593,16 +603,6 @@ class Payneteasy
             'cvv2' => $payneteasy_card_cvv??'',
         ];
 
-        // Only the masked card number (last four digits) and the expiry date are stored.
-        // The CVV is never stored: the field is cleared, overwriting any earlier value.
-        // The full card data stays in memory and is sent only with the gateway request below.
-        $digits = preg_replace('/\D/', '', (string) $payneteasy_card_number);
-        fn_update_order_payment_info($this->order_id, [
-            'card_number' => $digits === '' ? '' : str_repeat('X', max(strlen($digits) - 4, 0)) . substr($digits, -4),
-            'expiry_month' => (string) $payneteasy_card_expiry_month,
-            'expiry_year' => (string) $payneteasy_card_expiry_year,
-            'cvv2' => '',
-        ]);
 
 
         $data = [
