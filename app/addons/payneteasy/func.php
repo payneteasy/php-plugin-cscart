@@ -59,10 +59,5 @@ function fn_payneteasy_uninstall()
     }
     db_query('DELETE FROM ?:payment_processors WHERE admin_template = ?s', $admin_tpl);
 
-    $processor_id = db_get_field('SELECT processor_id FROM ?:payment_processors WHERE admin_template = ?s', $admin_tpl);
-    if (!empty($processor_id)) {
-        db_query('UPDATE ?:payments SET processor_id = 0, status = "D" WHERE processor_id = ?i', $processor_id);
-    }
-
     db_query('DROP TABLE ?:payneteasy_payments');
 }

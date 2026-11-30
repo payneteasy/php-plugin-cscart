@@ -16,6 +16,17 @@ class PaynetLogger
     const LOG_LEVEL_ERROR = 'ERROR';
 
     /**
+     * Field names that hold card data: their values are masked in every log line.
+     * "pan" matches only as a separate word, so names such as "company" are not masked.
+     */
+    const CARD_FIELD_PATTERN = '/card|cvv|cvc|(?<![a-z])pan(?![a-z])/i';
+
+    /**
+     * Field names that hold a card security code: they are removed from every log line.
+     */
+    const CVV_FIELD_PATTERN = '/cvv|cvc/i';
+
+    /**
      * @var string The path to the log file.
      */
     private string $logFilePath;
@@ -156,6 +167,70 @@ class PaynetLogger
 
 
     /**
+     * Mask card data in the context before it is written.
+     *
+     * Values of card fields keep only the last four digits of a card number;
+     * any other card field value is replaced by asterisks. CVV fields are removed.
+     * Nested arrays and objects are processed too.
+     *
+     * @param mixed $data The context data.
+     *
+     * @return mixed The context data without card data.
+     */
+    private function maskCardData($data)
+    {
+        if (is_object($data)) {
+            $data = get_object_vars($data);
+        }
+        if (!is_array($data)) {
+            return $data;
+        }
+
+        foreach ($data as $key => $value) {
+            if (is_string($key) && preg_match(self::CARD_FIELD_PATTERN, $key)) {
+                if (preg_match(self::CVV_FIELD_PATTERN, $key)) {
+                    unset($data[$key]);
+                } else {
+                    $data[$key] = $this->maskCardValue($value);
+                }
+                continue;
+            }
+
+            $data[$key] = $this->maskCardData($value);
+        }
+
+        return $data;
+    }
+
+
+    /**
+     * Mask a single card field value.
+     *
+     * @param mixed $value The field value.
+     *
+     * @return mixed The masked value.
+     */
+    private function maskCardValue($value)
+    {
+        if ($value === null || $value === '') {
+            return $value;
+        }
+        if (is_array($value)) {
+            return '***';
+        }
+
+        $digits = preg_replace('/\D/', '', (string) $value);
+
+        // A card number has 13 to 19 digits: keep only the last four
+        if (strlen($digits) >= 13 && strlen($digits) <= 19) {
+            return str_repeat('X', strlen($digits) - 4) . substr($digits, -4);
+        }
+
+        return '***';
+    }
+
+
+    /**
      * Prepare a log message with optional context and log level.
      *
      * @param string $message The log message.
@@ -166,6 +241,9 @@ class PaynetLogger
      */
     private function prepareMessage(string $message, array $context, string $logLevel): string
     {
+        // Card data never reaches the log file, whatever the level or the destination
+        $context = (array) $this->maskCardData($context);
+
         $resultMessage = '';
 
         if ($this->options['showCurrentDate']) {
