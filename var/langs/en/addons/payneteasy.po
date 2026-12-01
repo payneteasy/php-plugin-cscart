@@ -162,3 +162,19 @@ msgstr "Select the order status that will be displayed after a failed payment"
 msgctxt "Languages::payneteasy_select_an_option"
 msgid "Select an option"
 msgstr "Select an option"
+
+msgctxt "Languages::payneteasy_card_after_order"
+msgid "The card details are entered after the order is placed."
+msgstr "The card details are entered after the order is placed."
+
+msgctxt "Languages::payneteasy_card_title"
+msgid "Card payment"
+msgstr "Card payment"
+
+msgctxt "Languages::payneteasy_card_invalid"
+msgid "Check the card details and try again."
+msgstr "Check the card details and try again."
+
+msgctxt "Languages::payneteasy_pay"
+msgid "Pay"
+msgstr "Pay"
