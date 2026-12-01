@@ -23,6 +23,11 @@ class Payneteasy
     /** Seconds during which the card form can be sent */
     private const CARD_FORM_TTL = 3600;
 
+    /**
+     * Final statuses of a payment attempt that is not paid
+     */
+    private const FINAL_DECLINED = ['declined', 'filtered', 'error'];
+
 
     public function __construct(
         string $order_id,
@@ -68,7 +73,7 @@ class Payneteasy
             // Logging request data
             if (in_array($this->mode, ['return', 'webhook'])) $this->logger->debug(
                 __FUNCTION__ . ' > ' . $this->mode . ': ',
-                ($this->mode === 'return') ? ['request_data' => $_REQUEST] : ['php_input' => json_decode(file_get_contents('php://input'))]
+                ($this->mode === 'return') ? ['request_data' => $this->getLoggedRequestFields()] : ['php_input' => json_decode(file_get_contents('php://input'))]
             );
 
         } catch (\Exception $e) {
@@ -81,6 +86,25 @@ class Payneteasy
             throw $e;
 
         }
+    }
+
+
+    /**
+     * The fields of the return request that are written to the log.
+     * The rest of the request (customer data, card fields) is not logged.
+     *
+     * @return array
+     */
+    private function getLoggedRequestFields(): array
+    {
+        $fields = [];
+        foreach (['payment', 'merchant_order', 'client_orderid', 'orderid', 'status', 'type'] as $name) {
+            if (isset($_REQUEST[$name]) && is_scalar($_REQUEST[$name])) {
+                $fields[$name] = substr((string) $_REQUEST[$name], 0, 64);
+            }
+        }
+
+        return $fields;
     }
 
 
@@ -445,8 +469,8 @@ class Payneteasy
         // check all attempts of the order, newest first. An approved attempt wins,
         // then a processing one, otherwise the latest attempt.
         $this->ensurePaymentsTable();
-        $attempts = db_get_fields(
-            'SELECT paynet_order_id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i ORDER BY id DESC LIMIT 20',
+        $attempts = db_get_array(
+            'SELECT id, paynet_order_id, final_status FROM ?:payneteasy_payments WHERE merchant_order_id = ?i ORDER BY id DESC LIMIT 20',
             $order_id
         );
 
@@ -454,7 +478,24 @@ class Payneteasy
         $processing = null;
         $response = [];
 
-        foreach ($attempts ?: [''] as $paynet_order_id) {
+        foreach ($attempts ?: [['id' => 0, 'paynet_order_id' => '', 'final_status' => null]] as $row) {
+            $paynet_order_id = (string) $row['paynet_order_id'];
+
+            // An attempt the gateway has already declined does not change any more:
+            // its stored status is used and the gateway is not asked again.
+            $final_status = trim((string) ($row['final_status'] ?? ''));
+            if (in_array($final_status, self::FINAL_DECLINED, true)) {
+                if ($latest === null) {
+                    $latest = [
+                        'type' => 'status-response',
+                        'status' => $final_status,
+                        'paynet-order-id' => $paynet_order_id,
+                        'merchant-order-id' => (string) $order_id,
+                    ];
+                }
+                continue;
+            }
+
             $data = [
                 'login' => $this->processor_params['login'],
                 'client_orderid' => (string)$order_id,
@@ -483,6 +524,19 @@ class Payneteasy
             }
 
             $status = trim((string)($attempt['status'] ?? ''));
+
+            // Only a declined sale of this order: a declined refund leaves the sale paid
+            if (
+                (int) $row['id'] > 0 &&
+                in_array($status, self::FINAL_DECLINED, true) &&
+                trim((string) ($attempt['type'] ?? '')) === 'status-response' &&
+                trim((string) ($attempt['merchant-order-id'] ?? '')) === (string) $order_id &&
+                trim((string) ($attempt['paynet-order-id'] ?? '')) === $paynet_order_id &&
+                in_array(strtolower(trim((string) ($attempt['transaction-type'] ?? ''))), ['', 'sale'], true)
+            ) {
+                db_query('UPDATE ?:payneteasy_payments SET final_status = ?s WHERE id = ?i', $status, (int) $row['id']);
+            }
+
             if ($status === 'approved') {
                 return $attempt;
             }
@@ -584,15 +638,16 @@ class Payneteasy
      */
     private function handleCardForm(): void
     {
-        if ($this->isOrderPaid()) {
-            fn_order_placement_routines('route', $this->order_id, false);
-            return;
-        }
-
+        // Only the form of this order, and only while no sale was started after it was shown
         if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$this->isCardFormTokenValid((string) ($_POST['payneteasy_card'] ?? ''))) {
             // Not the form of this order: nothing is changed, the cart is kept
             fn_set_notification('E', __('error'), __('payneteasy_payment_failed'));
             fn_redirect(fn_url('', 'C', 'current'));
+            return;
+        }
+
+        if ($this->isOrderPaid()) {
+            fn_order_placement_routines('route', $this->order_id, false);
             return;
         }
 
@@ -610,6 +665,13 @@ class Payneteasy
         }
 
         try {
+            // A parallel submit of the same form may have started a sale while this
+            // request waited for the lock: then the form is no longer valid.
+            if (!$this->isCardFormTokenValid((string) ($_POST['payneteasy_card'] ?? ''))) {
+                fn_order_placement_routines('route', $this->order_id, false);
+                return;
+            }
+
             $status = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
             if (in_array($status, ['approved', 'processing'], true)) {
                 fn_order_placement_routines('route', $this->order_id, false);
@@ -680,7 +742,12 @@ class Payneteasy
      */
     private function cardFormToken(int $ts): string
     {
-        return hash_hmac('sha256', 'card-form:' . (int) $this->order_id . ':' . $ts, (string) ($this->processor_params['control_key'] ?? ''));
+        // The latest payment attempt is part of the signature: once a sale is
+        // started, a form shown before it can no longer be sent.
+        $this->ensurePaymentsTable();
+        $latest_attempt = (int) db_get_field('SELECT MAX(id) FROM ?:payneteasy_payments WHERE merchant_order_id = ?i', $this->order_id);
+
+        return hash_hmac('sha256', 'card-form:' . (int) $this->order_id . ':' . $ts . ':' . $latest_attempt, (string) ($this->processor_params['control_key'] ?? ''));
     }
 
 
@@ -1108,6 +1175,11 @@ class Payneteasy
         // Attempts are read newest first: give every row an id
         if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'id'")) {
             db_query('ALTER TABLE ?:payneteasy_payments ADD id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST, ADD INDEX merchant_order_id (merchant_order_id)');
+        }
+
+        // Declined attempts keep their status: the gateway is not asked about them again
+        if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'final_status'")) {
+            db_query('ALTER TABLE ?:payneteasy_payments ADD final_status varchar(16) DEFAULT NULL');
         }
     }
 
