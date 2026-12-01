@@ -27,6 +27,11 @@ class PaynetLogger
     const CVV_FIELD_PATTERN = '/cvv|cvc/i';
 
     /**
+     * Field names that hold customer personal data: their values are masked in every log line.
+     */
+    const PERSONAL_FIELD_PATTERN = '/e-?mail|phone|first[_-]?name|last[_-]?name|holder|address|zip|city|ip[_-]?address/i';
+
+    /**
      * @var string The path to the log file.
      */
     private string $logFilePath;
@@ -193,6 +198,11 @@ class PaynetLogger
                 } else {
                     $data[$key] = $this->maskCardValue($value);
                 }
+                continue;
+            }
+
+            if (is_string($key) && preg_match(self::PERSONAL_FIELD_PATTERN, $key)) {
+                $data[$key] = ($value === null || $value === '') ? $value : '***';
                 continue;
             }
 
