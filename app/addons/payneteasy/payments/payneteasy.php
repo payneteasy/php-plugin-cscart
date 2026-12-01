@@ -17,6 +17,12 @@ class Payneteasy
     public string $mode;
     private PaynetLogger $logger;
 
+    /** Card from the card form of this request: kept in memory only */
+    private ?array $card = null;
+
+    /** Seconds during which the card form can be sent */
+    private const CARD_FORM_TTL = 3600;
+
 
     public function __construct(
         string $order_id,
@@ -170,6 +176,11 @@ class Payneteasy
      */
     public function handleResponse(): void
     {
+        if ($this->mode === 'card') {
+            $this->handleCardForm();
+            exit;
+        }
+
         // The gateway returns the customer with a cross-site POST, which carries
         // no SameSite=Lax session cookie. Answering it would replace the
         // customer's session with an empty one and send them to the login page.
@@ -499,6 +510,13 @@ class Payneteasy
      */
     public function sendForPayment(): void
     {
+        // The card is not asked for at checkout: CS-Cart saves the checkout fields with
+        // the order. It is entered on the card page of the plugin instead.
+        if ($this->processor_params['payment_method'] == 'direct' && $this->card === null) {
+            $this->showCardForm(false);
+            exit;
+        }
+
         try {
             $pay_url_response = $this->getPayUrl();
 
@@ -560,14 +578,194 @@ class Payneteasy
 
 
     /**
+     * Processes the card form: checks it and starts the sale with the card.
+     *
+     * @return void
+     */
+    private function handleCardForm(): void
+    {
+        if ($this->isOrderPaid()) {
+            fn_order_placement_routines('route', $this->order_id, false);
+            return;
+        }
+
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$this->isCardFormTokenValid((string) ($_POST['payneteasy_card'] ?? ''))) {
+            // Not the form of this order: nothing is changed, the cart is kept
+            fn_set_notification('E', __('error'), __('payneteasy_payment_failed'));
+            fn_redirect(fn_url('', 'C', 'current'));
+            return;
+        }
+
+        $card = $this->getSubmittedCard($_POST);
+        if ($card === null) {
+            $this->showCardForm(true);
+            return;
+        }
+
+        // A repeated or parallel submit of the form must not start a second sale
+        $lock_name = $this->getOrderLockName() . '_card';
+        if ((int) db_get_field('SELECT GET_LOCK(?s, ?i)', $lock_name, 30) !== 1) {
+            fn_order_placement_routines('route', $this->order_id, false);
+            return;
+        }
+
+        try {
+            $status = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
+            if (in_array($status, ['approved', 'processing'], true)) {
+                fn_order_placement_routines('route', $this->order_id, false);
+                return;
+            }
+
+            $this->card = $card;
+            unset($card);
+            $this->sendForPayment();
+        } finally {
+            $this->card = null;
+            db_get_field('SELECT RELEASE_LOCK(?s)', $lock_name);
+        }
+    }
+
+
+    /**
+     * Shows the card page of a direct payment. The form is sent to the plugin,
+     * which sends the card to the gateway at once and never stores it.
+     *
+     * @param bool $invalid True if the card sent before was not accepted
+     *
+     * @return void
+     */
+    private function showCardForm(bool $invalid): void
+    {
+        $ts = time();
+        $action = fn_url('payment_notification.card?payment=payneteasy&merchant_order=' . (int) $this->order_id, 'C', 'current');
+        $token = $ts . '.' . $this->cardFormToken($ts);
+        $h = function ($text) {
+            return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');
+        };
+
+        header('Content-Type: text/html; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+            . '<title>' . $h($this->text('payneteasy_card_title', 'Card payment')) . '</title>'
+            . '<style>body{font-family:sans-serif;max-width:420px;margin:40px auto;padding:0 16px}'
+            . 'label{display:block;margin:12px 0 4px}input{width:100%;padding:8px;box-sizing:border-box;font-size:16px}'
+            . '.row{display:flex;gap:12px}.row div{flex:1}button{margin-top:20px;padding:10px 24px;font-size:16px}'
+            . '.error{color:#c00}</style></head><body>'
+            . '<h2>' . $h($this->text('payneteasy_card_title', 'Card payment')) . '</h2>'
+            . '<p>' . $h(__('order')) . ' #' . (int) $this->order_id . '</p>'
+            . ($invalid ? '<p class="error">' . $h($this->text('payneteasy_card_invalid', 'Check the card details and try again.')) . '</p>' : '')
+            . '<form method="post" action="' . $h($action) . '" class="payneteasy-card-form" autocomplete="on">'
+            . '<input type="hidden" name="payneteasy_card" value="' . $h($token) . '">'
+            . '<label for="pne_card_number">' . $h(__('card_number')) . '</label>'
+            . '<input type="text" id="pne_card_number" name="card_number" inputmode="numeric" autocomplete="cc-number" pattern="[0-9 \-]{12,23}" maxlength="23" required>'
+            . '<div class="row"><div><label for="pne_card_month">MM</label>'
+            . '<input type="text" id="pne_card_month" name="expiry_month" inputmode="numeric" autocomplete="cc-exp-month" placeholder="MM" pattern="[0-9]{1,2}" maxlength="2" required></div>'
+            . '<div><label for="pne_card_year">YY</label>'
+            . '<input type="text" id="pne_card_year" name="expiry_year" inputmode="numeric" autocomplete="cc-exp-year" placeholder="YY" pattern="[0-9]{2}([0-9]{2})?" maxlength="4" required></div></div>'
+            . '<label for="pne_card_name">' . $h(__('cardholder_name')) . '</label>'
+            . '<input type="text" id="pne_card_name" name="cardholder_name" autocomplete="cc-name" maxlength="128" required>'
+            . '<label for="pne_card_cvv2">' . $h(__('cvv2')) . '</label>'
+            . '<input type="password" id="pne_card_cvv2" name="cvv2" inputmode="numeric" autocomplete="cc-csc" pattern="[0-9]{3,4}" maxlength="4" required>'
+            . '<button type="submit">' . $h($this->text('payneteasy_pay', 'Pay')) . '</button>'
+            . '</form></body></html>';
+    }
+
+
+    /**
+     * Signature of the card form of this order, issued at $ts.
+     *
+     * @param int $ts
+     *
+     * @return string
+     */
+    private function cardFormToken(int $ts): string
+    {
+        return hash_hmac('sha256', 'card-form:' . (int) $this->order_id . ':' . $ts, (string) ($this->processor_params['control_key'] ?? ''));
+    }
+
+
+    /**
+     * True if the token was issued for this order and has not expired.
+     *
+     * @param string $token
+     *
+     * @return bool
+     */
+    private function isCardFormTokenValid(string $token): bool
+    {
+        if (!preg_match('/^([0-9]{1,12})\.([0-9a-f]{64})$/', $token, $m)) {
+            return false;
+        }
+        $age = time() - (int) $m[1];
+
+        return $age >= 0 && $age <= self::CARD_FORM_TTL && hash_equals($this->cardFormToken((int) $m[1]), $m[2]);
+    }
+
+
+    /**
+     * The card sent with the card form, checked and normalized.
+     *
+     * @param array $data Posted data
+     *
+     * @return array|null The card for the sale request, null if no valid card was sent
+     */
+    private function getSubmittedCard(array $data): ?array
+    {
+        $value = function ($name) use ($data): string {
+            return isset($data[$name]) && is_scalar($data[$name]) ? trim((string) $data[$name]) : '';
+        };
+        $number = preg_replace('/[\s-]+/', '', $value('card_number'));
+        $name = preg_replace('/\s+/', ' ', $value('cardholder_name'));
+        $month = $value('expiry_month');
+        $year = $value('expiry_year');
+        $cvv = $value('cvv2');
+
+        if (strlen($year) === 4 && ctype_digit($year)) {
+            $year = substr($year, 2);
+        }
+        if (!preg_match('/^[0-9]{12,19}$/', $number)
+            || !preg_match('/^(0?[1-9]|1[0-2])$/', $month)
+            || !preg_match('/^[0-9]{2}$/', $year)
+            || !preg_match('/^[0-9]{3,4}$/', $cvv)
+            || $name === '' || mb_strlen($name) > 128) {
+            return null;
+        }
+
+        return [
+            'credit_card_number' => $number,
+            'card_printed_name' => $name,
+            'expire_month' => str_pad($month, 2, '0', STR_PAD_LEFT),
+            'expire_year' => $year,
+            'cvv2' => $cvv,
+        ];
+    }
+
+
+    /**
+     * Language variable with a fallback for shops where it is not installed yet.
+     *
+     * @param string $name
+     * @param string $fallback
+     *
+     * @return string
+     */
+    private function text(string $name, string $fallback): string
+    {
+        $text = (string) __($name);
+
+        return ($text === '' || $text === $name || $text === '_' . $name) ? $fallback : $text;
+    }
+
+
+    /**
      * Gets the payment URL for the redirect.
      *
      * @return string Payment URL.
      */
     private function getPayUrl()
     {
-        // The card is taken into memory and the stored copy of the order is masked first,
-        // before anything else can fail: it keeps the last four digits and no CVV.
+        // Orders placed before the card page existed may still hold a card from the
+        // checkout: the stored copy is masked (last four digits, no CVV).
         $payneteasy_card_number       = $this->order_info['payment_info']['card_number']??'';
         $payneteasy_card_expiry_month = $this->order_info['payment_info']['expiry_month']??'';
         $payneteasy_card_expiry_year  = $this->order_info['payment_info']['expiry_year']??'';
@@ -596,12 +794,13 @@ class Payneteasy
         $this->order_info['payment_info']['paynet_base_total'] = number_format((float) $this->order_info['total'], 2, '.', '');
 
         $card_data = [
-            'credit_card_number' => $payneteasy_card_number??'',
-            'card_printed_name' => $payneteasy_card_name??'',
-            'expire_month' => $payneteasy_card_expiry_month??'',
-            'expire_year' => $payneteasy_card_expiry_year??'',
-            'cvv2' => $payneteasy_card_cvv??'',
+            'credit_card_number' => (string) ($this->card['credit_card_number'] ?? ''),
+            'card_printed_name' => (string) ($this->card['card_printed_name'] ?? ''),
+            'expire_month' => (string) ($this->card['expire_month'] ?? ''),
+            'expire_year' => (string) ($this->card['expire_year'] ?? ''),
+            'cvv2' => (string) ($this->card['cvv2'] ?? ''),
         ];
+        $this->card = null;
 
 
 
@@ -714,11 +913,11 @@ class Payneteasy
         // A failed notification (bad order id, foreign order, gateway or network
         // error) says nothing about the payment: only fail the order while
         // placing it, never from a notification request of any mode.
-        if (!defined('PAYMENT_NOTIFICATION') && !$this->isOrderPaid()) {
+        if ((!defined('PAYMENT_NOTIFICATION') || $this->mode === 'card') && !$this->isOrderPaid()) {
             $this->setOrUpdateOrderStatus($pp_response);
         }
 
-        if ($this->mode === 'return') {
+        if ($this->mode === 'return' || $this->mode === 'card') {
             $this->unpleasantEnding($pp_response['reason_text']);
         }
         elseif ($this->mode === 'webhook') {
@@ -755,8 +954,9 @@ class Payneteasy
      */
     private function isOrderOfCurrentCustomer(): bool
     {
-        // While the order is being placed it is always the customer's own order
-        if (!defined('PAYMENT_NOTIFICATION')) {
+        // While the order is being placed or paid on the card page (the form is signed
+        // for this order and checked first) it is always the customer's own order
+        if (!defined('PAYMENT_NOTIFICATION') || $this->mode === 'card') {
             return true;
         }
 
