@@ -239,7 +239,14 @@ class Payneteasy
                       $this->unpleasantEnding((string) ($this->order_info['payment_info']['reason_text'] ?? ''));
                       break;
                   default:
-                      fn_order_placement_routines('route', $this->order_id, false);
+                      // The placement routines put the order into the cart of the
+                      // current session: only the customer of the order gets them.
+                      // Anyone else is sent to the order page, which asks to sign in.
+                      if ($this->isOrderOfCurrentCustomer()) {
+                          fn_order_placement_routines('route', $this->order_id, false);
+                      } else {
+                          fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+                      }
                       break;
                 }
             }
