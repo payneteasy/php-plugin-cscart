@@ -559,9 +559,18 @@ class Payneteasy
                 'response' => $attempt
             ]);
 
-            // The gateway answers for any transaction id: use only answers for this order
-            if (isset($attempt['merchant-order-id']) && trim((string)$attempt['merchant-order-id']) !== (string)$order_id) {
+            // The gateway answers for any transaction id: use only answers about this
+            // attempt of this order
+            if (trim((string) ($attempt['merchant-order-id'] ?? '')) !== (string) $order_id
+                || trim((string) ($attempt['paynet-order-id'] ?? '')) !== $paynet_order_id) {
                 continue;
+            }
+
+            // An approved refund (reversal) of the sale is not a payment: the money
+            // went back to the customer
+            if (trim((string) ($attempt['status'] ?? '')) === 'approved'
+                && !in_array(strtolower(trim((string) ($attempt['transaction-type'] ?? ''))), ['', 'sale'], true)) {
+                $attempt['status'] = 'refunded';
             }
 
             $status = trim((string)($attempt['status'] ?? ''));
@@ -708,6 +717,27 @@ class Payneteasy
         if ($this->processor_params['payment_method'] == 'direct' && $this->card === null) {
             $this->showCardForm(false);
             exit;
+        }
+
+        // An earlier payment form may be paid already, with the result not recorded
+        // yet: it is recorded and no new form is made. While the earlier attempts
+        // cannot be checked, no new form is made either.
+        if ($this->processor_params['payment_method'] == 'form') {
+            try {
+                $prior = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
+            } catch (\Exception $e) {
+                $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked, no new form: ' . $e->getMessage(), [
+                    'order_id' => $this->order_id
+                ]);
+                fn_set_notification('E', __('error'), $this->text('payneteasy_try_later', 'The payment cannot be checked now. Please try again later.'));
+                fn_redirect(fn_url('checkout.checkout', 'C', 'current'));
+                return;
+            }
+            if ($prior === 'approved') {
+                $this->changePaymentStatusLocked();
+                fn_order_placement_routines('route', $this->order_id, false);
+                return;
+            }
         }
 
         try {
@@ -1148,7 +1178,8 @@ class Payneteasy
 
         // Set payment response for failure.
         $pp_response['order_status'] = $context['order_status'] ?? OrderStatuses::FAILED;
-        $pp_response['reason_text'] = $context['reason_text'] ?? $e->getMessage();
+        // The exception text (e.g. of cURL) is in the log only
+        $pp_response['reason_text'] = $context['reason_text'] ?? __('payneteasy_payment_failed');
 
         // A failed notification (bad order id, foreign order, gateway or network
         // error) says nothing about the payment: only fail the order while
@@ -1182,7 +1213,8 @@ class Payneteasy
         // any other visitor gets a general message.
         if ($this->isOrderOfCurrentCustomer()) {
             fn_clear_cart(Tygh::$app['session']['cart']);
-            fn_set_notification('E', __('error'), $reason_text);
+            // The reason comes from the gateway: shown as text, not as HTML
+            fn_set_notification('E', __('error'), htmlspecialchars($reason_text, ENT_QUOTES, 'UTF-8'));
         } else {
             fn_set_notification('E', __('error'), __('payneteasy_payment_failed'));
         }
