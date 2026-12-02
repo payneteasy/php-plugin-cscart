@@ -186,3 +186,7 @@ msgstr "The result of your payment is not known yet. Please do not pay again: co
 msgctxt "Languages::payneteasy_try_later"
 msgid "The payment cannot be checked now. Please try again later."
 msgstr "The payment cannot be checked now. Please try again later."
+
+msgctxt "Languages::payneteasy_https_required"
+msgid "Card payment needs a secure (https) connection."
+msgstr "Card payment needs a secure (https) connection."
