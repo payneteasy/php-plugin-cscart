@@ -342,8 +342,10 @@ class Payneteasy
         $failed_status = $this->processor_params['statuses']['failed'];
 
         $available_statuses = [
+            // Still in progress: Open, a standard status the shop sees as placed and
+            // not paid; the final answer of the gateway sets the paid or failed status
             'processing' => [
-                'order_status' => 'A',
+                'order_status' => OrderStatuses::OPEN,
                 'reason_text' => __('payneteasy_payment_received_but_not_confirmed')
             ],
             'approved' => [
