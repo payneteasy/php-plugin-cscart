@@ -820,6 +820,12 @@ class Payneteasy
             return;
         }
 
+        // A card sent over http is not used
+        if (!defined('HTTPS')) {
+            $this->showCardForm(false, $this->text('payneteasy_https_required', 'Card payment needs a secure (https) connection.'));
+            return;
+        }
+
         $card = $this->getSubmittedCard($_POST);
         if ($card === null) {
             $this->showCardForm(true);
@@ -882,7 +888,8 @@ class Payneteasy
     private function showCardForm(bool $invalid, string $message = ''): void
     {
         $ts = time();
-        $action = fn_url('payment_notification.card?payment=payneteasy&merchant_order=' . (int) $this->order_id, 'C', 'current');
+        // The card goes only to an https address
+        $action = fn_url('payment_notification.card?payment=payneteasy&merchant_order=' . (int) $this->order_id, 'C', 'https');
         $token = $ts . '.' . $this->cardFormToken($ts);
         $h = function ($text) {
             return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');

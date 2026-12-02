@@ -26,7 +26,8 @@
 <div class="control-group">
     <label class="control-label" for="payneteasy_control_key">{__("payneteasy_control_key_title")}:</label>
     <div class="controls">
-        <input type="text" name="payment_data[processor_params][control_key]" id="payneteasy_control_key" value="{$processor_params.control_key|escape:"html"}" size="120" required="required">
+        {* The saved key is not shown: an empty field keeps it *}
+        <input type="password" name="payment_data[processor_params][control_key]" id="payneteasy_control_key" value="" size="120" autocomplete="new-password"{if $processor_params.control_key} placeholder="********"{else} required="required"{/if}>
         <p class="muted description">{__("payneteasy_control_key_desc")}</p>
     </div>
 </div>

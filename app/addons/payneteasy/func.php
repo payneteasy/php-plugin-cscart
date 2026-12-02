@@ -3,6 +3,35 @@
 defined('BOOTSTRAP') or die('Access denied');
 
 /**
+ * Keeps the saved control key when the settings form is saved with an empty key
+ * field: the form does not show the key.
+ *
+ * @param array $payment_data Payment data from the form
+ * @param int   $payment_id   Payment id, 0 for a new payment
+ */
+function fn_payneteasy_update_payment_pre(&$payment_data, $payment_id = 0, ...$rest)
+{
+    if (empty($payment_id) || !isset($payment_data['processor_params']) || !is_array($payment_data['processor_params'])
+        || !array_key_exists('control_key', $payment_data['processor_params'])
+        || trim((string) $payment_data['processor_params']['control_key']) !== '') {
+        return;
+    }
+
+    $saved = db_get_field(
+        'SELECT p.processor_params FROM ?:payments p INNER JOIN ?:payment_processors pp ON pp.processor_id = p.processor_id'
+        . ' WHERE p.payment_id = ?i AND pp.processor_script = ?s',
+        $payment_id,
+        'payneteasy.php'
+    );
+    $saved = $saved ? @unserialize($saved, ['allowed_classes' => false]) : [];
+
+    if (is_array($saved) && !empty($saved['control_key'])) {
+        $payment_data['processor_params']['control_key'] = $saved['control_key'];
+    }
+}
+
+
+/**
  * Install the Payneteasy payment processor.
  *
  * This function is responsible for installing the Payneteasy payment processor. It defines the processor data,

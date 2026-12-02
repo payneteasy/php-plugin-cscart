@@ -182,3 +182,7 @@ msgstr "Результат оплаты пока неизвестен. Не оп
 msgctxt "Languages::payneteasy_try_later"
 msgid "The payment cannot be checked now. Please try again later."
 msgstr "Сейчас не удаётся проверить оплату. Попробуйте позже."
+
+msgctxt "Languages::payneteasy_https_required"
+msgid "Card payment needs a secure (https) connection."
+msgstr "Для оплаты картой нужно защищённое соединение (https)."
