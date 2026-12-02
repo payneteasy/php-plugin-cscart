@@ -995,6 +995,9 @@ class Payneteasy
             $this->unpleasantEnding($pp_response['reason_text']);
         }
         elseif ($this->mode === 'webhook') {
+            // The payment could not be checked (gateway or network error): the
+            // gateway is asked to send the notification again
+            http_response_code(503);
             die('error');
         }
     }
