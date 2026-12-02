@@ -31,6 +31,10 @@ class Payneteasy
     // Status of a card sale without an answer from the gateway: it may have been made
     private const STATUS_UNKNOWN = 'unknown';
 
+    // Requests that may ask the gateway, per client address and window (seconds)
+    private const REQUEST_LIMIT = 60;
+    private const REQUEST_WINDOW = 600;
+
 
     public function __construct(
         string $order_id,
@@ -223,6 +227,15 @@ class Payneteasy
         }
 
         try {
+            // Anyone can open these addresses: a request that is not a signed
+            // gateway notification asks the gateway only within a limit per
+            // client address. Over the limit the order is shown as it is.
+            $may_ask = $this->isSignedCallback() || $this->mayAskGateway();
+            if (!$may_ask && $this->mode === 'webhook') {
+                http_response_code(429);
+                die('busy');
+            }
+
             // A signed notification may bring the gateway id of a card sale whose
             // answer was lost
             if ($this->mode === 'webhook') {
@@ -232,7 +245,7 @@ class Payneteasy
             // One request at a time changes the order. A request that cannot get
             // the lock changes nothing: the customer sees the order as it is,
             // the gateway is asked to repeat the notification.
-            if (!$this->changePaymentStatusLocked() && $this->mode === 'webhook') {
+            if ($may_ask && !$this->changePaymentStatusLocked() && $this->mode === 'webhook') {
                 http_response_code(503);
                 die('busy');
             }
@@ -593,9 +606,7 @@ class Payneteasy
         };
         $paynet_order_id = $field('orderid');
         $key = (string) ($this->processor_params['control_key'] ?? '');
-        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) || $field('client_orderid') !== (string) $this->order_id
-            || $key === '' || $field('status') === ''
-            || !hash_equals(sha1($field('status') . $paynet_order_id . $field('client_orderid') . $key), strtolower($field('control')))) {
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) || !$this->isSignedCallback()) {
             return;
         }
 
@@ -624,6 +635,49 @@ class Payneteasy
             && trim((string) ($status['paynet-order-id'] ?? '')) === $paynet_order_id) {
             db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i', $paynet_order_id, $marker);
         }
+    }
+
+    /**
+     * TRUE for a gateway notification of this order signed with the merchant key:
+     * sha1(status + orderid + client_orderid + key).
+     */
+    private function isSignedCallback(): bool
+    {
+        $field = function (string $name): string {
+            return isset($_REQUEST[$name]) && is_scalar($_REQUEST[$name]) ? trim((string) $_REQUEST[$name]) : '';
+        };
+        $key = (string) ($this->processor_params['control_key'] ?? '');
+
+        return $key !== '' && $field('status') !== '' && $field('orderid') !== ''
+            && $field('client_orderid') === (string) $this->order_id
+            && hash_equals(sha1($field('status') . $field('orderid') . $field('client_orderid') . $key), strtolower($field('control')));
+    }
+
+    /**
+     * Counts a request that may ask the gateway, per client address: FALSE when the
+     * address has made REQUEST_LIMIT such requests in REQUEST_WINDOW seconds. There
+     * is no limit per order: an outsider must not block the order's customer.
+     */
+    private function mayAskGateway(): bool
+    {
+        db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_request_limit ('
+            . 'address char(64) NOT NULL PRIMARY KEY, window_start int unsigned NOT NULL, hits int unsigned NOT NULL)');
+
+        $address = hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        $now = time();
+        $old = $now - self::REQUEST_WINDOW;
+        // A new window starts when the previous one is over; otherwise the request is counted
+        db_query(
+            'INSERT INTO ?:payneteasy_request_limit (address, window_start, hits) VALUES (?s, ?i, 1)'
+            . ' ON DUPLICATE KEY UPDATE hits = IF(window_start < ?i, 1, hits + 1), window_start = IF(window_start < ?i, ?i, window_start)',
+            $address, $now, $old, $old, $now
+        );
+        // Old windows of other addresses are removed now and then
+        if (mt_rand(1, 100) === 1) {
+            db_query('DELETE FROM ?:payneteasy_request_limit WHERE window_start < ?i', $old);
+        }
+
+        return (int) db_get_field('SELECT hits FROM ?:payneteasy_request_limit WHERE address = ?s', $address) <= self::REQUEST_LIMIT;
     }
 
     /**
