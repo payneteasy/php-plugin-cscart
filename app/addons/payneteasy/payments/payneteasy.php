@@ -28,6 +28,9 @@ class Payneteasy
      */
     private const FINAL_DECLINED = ['declined', 'filtered', 'error'];
 
+    // Status of a card sale without an answer from the gateway: it may have been made
+    private const STATUS_UNKNOWN = 'unknown';
+
 
     public function __construct(
         string $order_id,
@@ -220,6 +223,12 @@ class Payneteasy
         }
 
         try {
+            // A signed notification may bring the gateway id of a card sale whose
+            // answer was lost
+            if ($this->mode === 'webhook') {
+                $this->adoptCallbackAttempt();
+            }
+
             // One request at a time changes the order. A request that cannot get
             // the lock changes nothing: the customer sees the order as it is,
             // the gateway is asked to repeat the notification.
@@ -484,9 +493,19 @@ class Payneteasy
         $latest = null;
         $processing = null;
         $response = [];
+        $unknown = false;
 
-        foreach ($attempts ?: [['id' => 0, 'paynet_order_id' => '', 'final_status' => null]] as $row) {
+        // Without an attempt there is nothing to ask: a status request without the
+        // gateway id is answered by the merchant order number, which may belong to
+        // a transaction of another shop or of an earlier database
+        foreach ($attempts ?: [] as $row) {
             $paynet_order_id = (string) $row['paynet_order_id'];
+
+            // A card sale without an answer: there is no gateway id to ask about
+            if ((int) $row['id'] > 0 && $paynet_order_id === '0') {
+                $unknown = true;
+                continue;
+            }
 
             // An attempt the gateway has already declined does not change any more:
             // its stored status is used and the gateway is not asked again.
@@ -555,7 +574,64 @@ class Payneteasy
             }
         }
 
+        if ($processing === null && $unknown) {
+            return ['status' => self::STATUS_UNKNOWN];
+        }
+
         return $processing ?? $latest ?? $response;
+    }
+
+    /**
+     * Takes the gateway id from a signed gateway notification for a card sale
+     * whose answer was lost, after a status request confirms the id belongs to
+     * this order.
+     */
+    private function adoptCallbackAttempt(): void
+    {
+        $field = function (string $name): string {
+            return isset($_REQUEST[$name]) && is_scalar($_REQUEST[$name]) ? trim((string) $_REQUEST[$name]) : '';
+        };
+        $paynet_order_id = $field('orderid');
+        $key = (string) ($this->processor_params['control_key'] ?? '');
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) || $field('client_orderid') !== (string) $this->order_id
+            || $key === '' || $field('status') === ''
+            || !hash_equals(sha1($field('status') . $paynet_order_id . $field('client_orderid') . $key), strtolower($field('control')))) {
+            return;
+        }
+
+        $this->ensurePaymentsTable();
+        $marker = db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', $this->order_id);
+        $known = db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1', $this->order_id, $paynet_order_id);
+        if (!$marker || $known) {
+            return;
+        }
+
+        $action_url = $this->processor_params['sandbox'] ? $this->processor_params['sandbox_url'] : $this->processor_params['live_url'];
+        $data = [
+            'login' => $this->processor_params['login'],
+            'client_orderid' => (string) $this->order_id,
+            'orderid' => $paynet_order_id,
+        ];
+        $data['control'] = $this->signStatusRequest($data, $this->processor_params['login'], $key);
+        $status = $this->getPaynetApi()->status(
+            $data,
+            $this->processor_params['payment_method'],
+            $this->processor_params['sandbox'],
+            $action_url,
+            $this->processor_params['endpoint_id']
+        );
+        if (trim((string) ($status['merchant-order-id'] ?? '')) === (string) $this->order_id
+            && trim((string) ($status['paynet-order-id'] ?? '')) === $paynet_order_id) {
+            db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i', $paynet_order_id, $marker);
+        }
+    }
+
+    /**
+     * The customer message for a card sale whose result is not known.
+     */
+    private function unknownResultText(): string
+    {
+        return $this->text('payneteasy_payment_unknown', 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.');
     }
 
 
@@ -679,9 +755,23 @@ class Payneteasy
                 return;
             }
 
-            $status = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
+            // The earlier attempts must be checked before a new sale: if the gateway
+            // cannot be asked now, no sale is sent and the customer may try later
+            try {
+                $status = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
+            } catch (\Exception $e) {
+                $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked, no sale sent: ' . $e->getMessage(), [
+                    'order_id' => $this->order_id
+                ]);
+                $this->showCardForm(false, $this->text('payneteasy_try_later', 'The payment cannot be checked now. Please try again later.'));
+                return;
+            }
             if (in_array($status, ['approved', 'processing'], true)) {
                 fn_order_placement_routines('route', $this->order_id, false);
+                return;
+            }
+            if ($status === self::STATUS_UNKNOWN) {
+                $this->unpleasantEnding($this->unknownResultText());
                 return;
             }
 
@@ -703,7 +793,7 @@ class Payneteasy
      *
      * @return void
      */
-    private function showCardForm(bool $invalid): void
+    private function showCardForm(bool $invalid, string $message = ''): void
     {
         $ts = time();
         $action = fn_url('payment_notification.card?payment=payneteasy&merchant_order=' . (int) $this->order_id, 'C', 'current');
@@ -723,6 +813,7 @@ class Payneteasy
             . '<h2>' . $h($this->text('payneteasy_card_title', 'Card payment')) . '</h2>'
             . '<p>' . $h(__('order')) . ' #' . (int) $this->order_id . '</p>'
             . ($invalid ? '<p class="error">' . $h($this->text('payneteasy_card_invalid', 'Check the card details and try again.')) . '</p>' : '')
+            . ($message !== '' ? '<p class="error">' . $h($message) . '</p>' : '')
             . '<form method="post" action="' . $h($action) . '" class="payneteasy-card-form" autocomplete="on">'
             . '<input type="hidden" name="payneteasy_card" value="' . $h($token) . '">'
             . '<label for="pne_card_number">' . $h(__('card_number')) . '</label>'
@@ -933,13 +1024,25 @@ class Payneteasy
                 $this->processor_params['endpoint_id']
             );
         } elseif ($this->processor_params['payment_method'] == 'direct') {
-            $response = $this->getPaynetApi()->saleDirect(
-                $data,
-                $this->processor_params['payment_method'],
-                $this->processor_params['sandbox'],
-                $action_url,
-                $this->processor_params['endpoint_id']
-            );
+            try {
+                $response = $this->getPaynetApi()->saleDirect(
+                    $data,
+                    $this->processor_params['payment_method'],
+                    $this->processor_params['sandbox'],
+                    $action_url,
+                    $this->processor_params['endpoint_id']
+                );
+            } catch (\Exception $e) {
+                // No answer to the card sale: the card may have been charged. The
+                // attempt is kept without a gateway id, so no new sale is sent for the
+                // order; a signed gateway notification can still bring the id.
+                $this->ensurePaymentsTable();
+                db_query('INSERT INTO ?:payneteasy_payments ?e', [
+                    'paynet_order_id' => 0,
+                    'merchant_order_id' => (int) $this->order_id,
+                ]);
+                throw new PaynetException($e->getMessage(), ['unknown_result' => true]);
+            }
         }
 
         // Logging output
@@ -979,6 +1082,13 @@ class Payneteasy
             $e->getMessage(),
             $this->order_id ?: ''
         ), $context);
+
+        // The result of the card sale is not known: the order is not failed, the
+        // customer is asked not to pay again
+        if (!empty($context['unknown_result']) && $this->mode === 'card') {
+            $this->unpleasantEnding($this->unknownResultText());
+            return;
+        }
 
         // Set payment response for failure.
         $pp_response['order_status'] = $context['order_status'] ?? OrderStatuses::FAILED;

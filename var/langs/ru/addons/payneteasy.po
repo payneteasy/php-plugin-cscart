@@ -174,3 +174,11 @@ msgstr "Проверьте данные карты и попробуйте ещ�
 msgctxt "Languages::payneteasy_pay"
 msgid "Pay"
 msgstr "Оплатить"
+
+msgctxt "Languages::payneteasy_payment_unknown"
+msgid "The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment."
+msgstr "Результат оплаты пока неизвестен. Не оплачивайте заказ повторно: обратитесь в магазин, он проверит платёж."
+
+msgctxt "Languages::payneteasy_try_later"
+msgid "The payment cannot be checked now. Please try again later."
+msgstr "Сейчас не удаётся проверить оплату. Попробуйте позже."
