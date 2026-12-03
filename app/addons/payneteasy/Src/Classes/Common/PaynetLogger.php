@@ -10,6 +10,12 @@ use \Src\Classes\Exception\PaynetException;
 class PaynetLogger
 {
     /**
+     * First line of a log file: the web server runs the file as PHP and shows nothing.
+     * The files directory is not closed for every web server (nginx ignores .htaccess).
+     */
+    const LOG_GUARD = "<?php die(); ?>\n";
+
+    /**
      * Log level constants for messages.
      */
     const LOG_LEVEL_DEBUG = 'DEBUG';
@@ -164,9 +170,44 @@ class PaynetLogger
      */
     public function writeToFile(string $message)
     {
-        $result = file_put_contents($this->logFilePath, $message . PHP_EOL, FILE_APPEND);
-        if ($result === false) {
+        $this->createLogDirectory();
+        self::protectOldLogs(dirname($this->logFilePath));
+
+        // The size check and the write are done under one lock: the guard line is
+        // written once, as the first line of a new file
+        $result = false;
+        $handle = @fopen($this->logFilePath, 'c');
+        if ($handle !== false) {
+            if (flock($handle, LOCK_EX)) {
+                $stat = fstat($handle);
+                $text = (!$stat || $stat['size'] === 0 ? self::LOG_GUARD : '') . $message . PHP_EOL;
+                fseek($handle, 0, SEEK_END);
+                $result = fwrite($handle, $text) === strlen($text);
+                flock($handle, LOCK_UN);
+            }
+            fclose($handle);
+        }
+        if (!$result) {
             throw new PaynetException('Не удалось выполнить запись в файл логирования.');
+        }
+    }
+
+    /**
+     * Moves the open Payneteasy-*.log files written by older versions into protected
+     * .log.php files, which the web server does not show.
+     *
+     * @param string $logDirectory
+     *
+     * @return void
+     */
+    public static function protectOldLogs(string $logDirectory): void
+    {
+        foreach ((array) glob(rtrim($logDirectory, '/') . '/Payneteasy-*.log') as $old) {
+            $protected = $old . '.php';
+            $text = @file_get_contents($old);
+            if ($text !== false && @file_put_contents($protected, (is_file($protected) ? '' : self::LOG_GUARD) . $text, FILE_APPEND) !== false) {
+                @unlink($old);
+            }
         }
     }
 
@@ -318,7 +359,7 @@ class PaynetLogger
     {
         $logDirectory = dirname($this->logFilePath);
         if (!is_dir($logDirectory)) {
-            mkdir($logDirectory, 0777, true);
+            mkdir($logDirectory, 0750, true);
         }
     }
 }
