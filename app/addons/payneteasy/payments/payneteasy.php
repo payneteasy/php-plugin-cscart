@@ -1472,7 +1472,7 @@ class Payneteasy
         $this->logger = $logger
                         ->setOption('additionalCommonText', $mode_key)
                         ->setLogFilePath(
-                            fn_get_files_dir_path() . 'Payneteasy-' . date('d-m-Y') . '.log'
+                            fn_get_files_dir_path() . 'Payneteasy-' . date('d-m-Y') . '.log.php'
                         )->setCustomRecording(function($message) use ($logger) {
                             if (
                                 isset($this->processor_params['logging']) &&
