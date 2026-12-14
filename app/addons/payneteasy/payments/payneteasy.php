@@ -20,6 +20,12 @@ class Payneteasy
     /** Card from the card form of this request: kept in memory only */
     private ?array $card = null;
 
+    /** Row id of the mark written before a card sale (0: none) */
+    private int $markerId = 0;
+
+    /** True once a card sale has a stored gateway id */
+    private bool $attemptStored = false;
+
     /** Seconds during which the card form can be sent */
     private const CARD_FORM_TTL = 3600;
 
@@ -276,7 +282,7 @@ class Payneteasy
                 die('ok');
             }
 
-        } catch (\Exception | PaynetException $e) {
+        } catch (\Throwable $e) {
             $this->executeErrorScenario($e);
         }
     }
@@ -644,7 +650,7 @@ class Payneteasy
         );
         if (trim((string) ($status['merchant-order-id'] ?? '')) === (string) $this->order_id
             && trim((string) ($status['paynet-order-id'] ?? '')) === $paynet_order_id) {
-            db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i', $paynet_order_id, $marker);
+            db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i AND paynet_order_id = 0', $paynet_order_id, $marker);
         }
     }
 
@@ -725,7 +731,7 @@ class Payneteasy
         if ($this->processor_params['payment_method'] == 'form') {
             try {
                 $prior = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked, no new form: ' . $e->getMessage(), [
                     'order_id' => $this->order_id
                 ]);
@@ -738,6 +744,11 @@ class Payneteasy
                 fn_order_placement_routines('route', $this->order_id, false);
                 return;
             }
+            if ($prior === self::STATUS_UNKNOWN) {
+                // An earlier card sale of this order has no known result: no new sale now
+                $this->unpleasantEnding($this->unknownResultText());
+                return;
+            }
         }
 
         try {
@@ -746,6 +757,11 @@ class Payneteasy
             // A refused request (validation error, wrong settings) starts no
             // payment: the order fails, there is nothing to wait for.
             if (!ctype_digit(trim((string) ($pay_url_response['paynet-order-id'] ?? '')))) {
+                if ($this->processor_params['payment_method'] == 'direct'
+                    && !in_array((string) ($pay_url_response['type'] ?? ''), ['validation-error', 'error'], true)) {
+                    // Not a clear refusal: the sale may have been made
+                    throw new PaynetException('The answer to the card sale is not clear', ['unknown_result' => true]);
+                }
                 $reason_text = trim((string) ($pay_url_response['error-message'] ?? '')) ?: __('payneteasy_failed_get_payment_url');
                 throw new PaynetException($reason_text, [
                     'order_status' => $this->processor_params['statuses']['failed'] ?? OrderStatuses::FAILED,
@@ -792,9 +808,21 @@ class Payneteasy
                 } else {
                     fn_order_placement_routines('route', $this->order_id, false);
                 }
+            } elseif ($this->processor_params['payment_method'] == 'direct') {
+                // No usable status after the sale: the result is not known yet
+                throw new PaynetException('The status of the card sale is not usable', ['unknown_result' => true]);
             }
 
-        } catch (\Exception | PaynetException $e) {
+        } catch (\Throwable $e) {
+            // A card sale with a stored gateway id may be paid: a failed check of its
+            // status does not fail the order, the result is not known yet
+            if ($this->processor_params['payment_method'] == 'direct' && ($this->markerId > 0 || $this->attemptStored)
+                && empty((method_exists($e, 'getContext') ? $e->getContext() : [])['unknown_result'])) {
+                $this->logger->error(__FUNCTION__ . ' > ' . get_class($e) . ' after the card sale was sent: ' . $e->getMessage(), [
+                    'order_id' => $this->order_id
+                ]);
+                $e = new PaynetException($e->getMessage(), ['unknown_result' => true], 0, $e);
+            }
             $this->executeErrorScenario($e);
         }
     }
@@ -851,7 +879,7 @@ class Payneteasy
             // cannot be asked now, no sale is sent and the customer may try later
             try {
                 $status = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked, no sale sent: ' . $e->getMessage(), [
                     'order_id' => $this->order_id
                 ]);
@@ -1117,6 +1145,20 @@ class Payneteasy
                 $this->processor_params['endpoint_id']
             );
         } elseif ($this->processor_params['payment_method'] == 'direct') {
+            // The mark of a card sale without an answer is written BEFORE the request: if
+            // the request goes out and no answer comes back, the card may have been
+            // charged, and no new sale is sent for the order. It is removed when the request
+            // did not leave or the gateway refused it, and it takes the gateway id when the
+            // sale is created. A signed gateway notification can bring the id as well.
+            $this->ensurePaymentsTable();
+            $this->markerId = (int) db_query('INSERT INTO ?:payneteasy_payments ?e', [
+                'paynet_order_id' => 0,
+                'merchant_order_id' => (int) $this->order_id,
+            ]);
+            if ($this->markerId <= 0) {
+                throw new PaynetException('The mark of the sale was not stored');
+            }
+
             try {
                 $response = $this->getPaynetApi()->saleDirect(
                     $data,
@@ -1125,16 +1167,26 @@ class Payneteasy
                     $action_url,
                     $this->processor_params['endpoint_id']
                 );
-            } catch (\Exception $e) {
-                // No answer to the card sale: the card may have been charged. The
-                // attempt is kept without a gateway id, so no new sale is sent for the
-                // order; a signed gateway notification can still bring the id.
-                $this->ensurePaymentsTable();
-                db_query('INSERT INTO ?:payneteasy_payments ?e', [
-                    'paynet_order_id' => 0,
-                    'merchant_order_id' => (int) $this->order_id,
-                ]);
+            } catch (\Throwable $e) {
+                $context = method_exists($e, 'getContext') ? $e->getContext() : [];
+                if (($context['request_sent'] ?? true) === false) {
+                    // The request did not reach the gateway: nothing was sold
+                    $this->removeMarker();
+                    throw new PaynetException($e->getMessage(), []);
+                }
                 throw new PaynetException($e->getMessage(), ['unknown_result' => true]);
+            }
+
+            if (!ctype_digit(trim((string) ($response['paynet-order-id'] ?? '')))) {
+                if (in_array((string) ($response['type'] ?? ''), ['validation-error', 'error'], true)) {
+                    // The gateway refused the request before creating a sale
+                    $this->removeMarker();
+                } else {
+                    $this->logger->error(__FUNCTION__ . ' > the answer to the card sale is not clear, the order is blocked for new sales: ', [
+                        'order_id' => $this->order_id,
+                        'marker_id' => $this->markerId,
+                    ]);
+                }
             }
         }
 
@@ -1148,10 +1200,19 @@ class Payneteasy
         $paynet_order_id = trim((string)($response['paynet-order-id'] ?? ''));
         if (ctype_digit($paynet_order_id)) {
             $this->ensurePaymentsTable();
-            db_query('INSERT INTO ?:payneteasy_payments ?e', [
-                'paynet_order_id' => $paynet_order_id,
-                'merchant_order_id' => (int)$this->order_id,
-            ]);
+            $stored = false;
+            if ($this->markerId > 0) {
+                // The mark written before the request takes the id of the sale
+                db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i AND paynet_order_id IN (0, ?s)', $paynet_order_id, $this->markerId, $paynet_order_id);
+                $stored = (bool) db_get_field('SELECT id FROM ?:payneteasy_payments WHERE id = ?i AND paynet_order_id = ?s', $this->markerId, $paynet_order_id);
+            }
+            if (!$stored) {
+                db_query('INSERT INTO ?:payneteasy_payments ?e', [
+                    'paynet_order_id' => $paynet_order_id,
+                    'merchant_order_id' => (int)$this->order_id,
+                ]);
+            }
+            $this->attemptStored = true;
         }
 
         return $response;
@@ -1368,6 +1429,18 @@ class Payneteasy
             $total = (float) fn_format_price_by_currency($total, CART_PRIMARY_CURRENCY, $currency);
         }
         return number_format($total, 2, '.', '');
+    }
+
+
+    /**
+     * Removes the mark of a card sale that did not leave or was refused by the gateway.
+     */
+    private function removeMarker(): void
+    {
+        if ($this->markerId > 0) {
+            db_query('DELETE FROM ?:payneteasy_payments WHERE id = ?i AND paynet_order_id = 0', $this->markerId);
+            $this->markerId = 0;
+        }
     }
 
 
