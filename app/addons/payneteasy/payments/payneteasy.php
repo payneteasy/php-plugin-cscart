@@ -37,6 +37,11 @@ class Payneteasy
     // Status of a card sale without an answer from the gateway: it may have been made
     private const STATUS_UNKNOWN = 'unknown';
 
+    /**
+     * True when the last status check gave no usable result for an attempt of the order
+     */
+    private $status_unknown = false;
+
     // Requests that may ask the gateway, per client address and window (seconds)
     private const REQUEST_LIMIT = 60;
     private const REQUEST_WINDOW = 600;
@@ -251,7 +256,8 @@ class Payneteasy
             // One request at a time changes the order. A request that cannot get
             // the lock changes nothing: the customer sees the order as it is,
             // the gateway is asked to repeat the notification.
-            if ($may_ask && !$this->changePaymentStatusLocked() && $this->mode === 'webhook') {
+            $checked = $may_ask && $this->changePaymentStatusLocked();
+            if ($may_ask && !$checked && $this->mode === 'webhook') {
                 http_response_code(503);
                 die('busy');
             }
@@ -259,12 +265,28 @@ class Payneteasy
             if ($this->mode === 'return') {
                 $current_order_status = $this->getCurrentOrderStatus();
 
+                // The gateway gave no usable result for an attempt of the order, or it was not
+                // asked now (request limit, the order busy): it may be paid. The order page, not a
+                // decline or the placement routines (they offer to pay again)
+                if ((!$checked || $this->status_unknown) && !$this->isOrderPaid()) {
+                    if ($this->isOrderOfCurrentCustomer()) {
+                        fn_set_notification('W', __('warning'), $this->unknownResultText());
+                    }
+                    fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+                    return;
+                }
+
                 // On an error or refund status
                 // clear the cart and redirect to the home page
+                // A refund and a decline may share the order status (settings): the stored
+                // fixed text of the order tells them apart
+                $refunded_text = $this->text('payneteasy_payment_refunded', 'Payment refunded');
+                $stored_reason = (string) ($this->order_info['payment_info']['reason_text'] ?? '');
                 switch ($current_order_status) {
                   case $this->processor_params['statuses']['failed']:
                   case 'E':
-                      $this->unpleasantEnding((string) ($this->order_info['payment_info']['reason_text'] ?? ''));
+                      $this->unpleasantEnding($stored_reason === $refunded_text || ($current_order_status === 'E' && $current_order_status !== $this->processor_params['statuses']['failed'])
+                          ? $refunded_text : $this->declinedText());
                       break;
                   default:
                       // The placement routines put the order into the cart of the
@@ -360,15 +382,21 @@ class Payneteasy
             ],
             'error' => [
                 'order_status' => $failed_status,
-                'reason_text' => trim((string) ($payment_status_data['error-message'] ?? ''))
+                // The shop shows reason_text to the customer: a fixed text; the reason of the
+                // gateway goes to the log only (payment data may be shown on the order page)
+                'reason_text' => $this->declinedText()
             ],
             'declined' => [
                 'order_status' => $failed_status,
-                'reason_text' => trim((string) ($payment_status_data['error-message'] ?? ''))
+                // The shop shows reason_text to the customer: a fixed text; the reason of the
+                // gateway goes to the log only (payment data may be shown on the order page)
+                'reason_text' => $this->declinedText()
             ],
             'filtered' => [
                 'order_status' => $failed_status,
-                'reason_text' => trim((string) ($payment_status_data['error-message'] ?? ''))
+                // The shop shows reason_text to the customer: a fixed text; the reason of the
+                // gateway goes to the log only (payment data may be shown on the order page)
+                'reason_text' => $this->declinedText()
             ],
             'refunded' => [
                 'order_status' => 'E',
@@ -377,6 +405,16 @@ class Payneteasy
         ];
 
         $order_status_data = $available_statuses[$payment_status] ?? [];
+
+        // The reason of a refusal is for the merchant: the log keeps it, the customer gets a fixed text
+        if (in_array($payment_status, ['error', 'declined', 'filtered'], true)
+            && trim((string) ($payment_status_data['error-message'] ?? '')) !== '') {
+            $this->logger->error(__FUNCTION__ . ' > payment refused by the gateway: ', [
+                'order_id' => $this->order_id,
+                'status' => $payment_status,
+                'reason' => trim((string) $payment_status_data['error-message'])
+            ]);
+        }
 
         // An approved sale counts only for the amount and currency of this order.
         if ($payment_status === 'approved' && !$this->isPaidInFull($payment_status_data)) {
@@ -464,7 +502,7 @@ class Payneteasy
         } elseif ($current_order_status !== $failed_status) {
             $this->setOrUpdateOrderStatus([
                 'order_status' => $failed_status,
-                'reason_text' => __('payneteasy_payment_failed')
+                'reason_text' => $this->declinedText()
             ]);
 
             // Logging unsuccessful payment
@@ -515,6 +553,9 @@ class Payneteasy
         $processing = null;
         $response = [];
         $unknown = false;
+        // An attempt whose answer can not be used (not about it, an error, an unknown
+        // status) may be paid: no decline is concluded from the other attempts
+        $unclear = false;
 
         // Without an attempt there is nothing to ask: a status request without the
         // gateway id is answered by the merchant order number, which may belong to
@@ -569,6 +610,7 @@ class Payneteasy
             // attempt of this order
             if (trim((string) ($attempt['merchant-order-id'] ?? '')) !== (string) $order_id
                 || trim((string) ($attempt['paynet-order-id'] ?? '')) !== $paynet_order_id) {
+                $unclear = true;
                 continue;
             }
 
@@ -599,15 +641,20 @@ class Payneteasy
             if ($status === 'processing' && $processing === null) {
                 $processing = $attempt;
             }
+            if (!in_array($status, array_merge(['approved', 'processing', 'refunded'], self::FINAL_DECLINED), true)) {
+                $unclear = true;
+            }
             if ($latest === null) {
                 $latest = $attempt;
             }
         }
 
-        if ($processing === null && $unknown) {
+        if ($processing === null && ($unknown || $unclear)) {
+            $this->status_unknown = true;
             return ['status' => self::STATUS_UNKNOWN];
         }
 
+        $this->status_unknown = false;
         return $processing ?? $latest ?? $response;
     }
 
@@ -705,6 +752,23 @@ class Payneteasy
         return $this->text('payneteasy_payment_unknown', 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.');
     }
 
+    /**
+     * Text for the customer of a payment the gateway declined. The reason of the gateway is
+     * for the merchant only (log and payment data of the order).
+     */
+    private function declinedText(): string
+    {
+        return $this->text('payneteasy_payment_declined', 'The payment was declined. Please try again or choose another payment method.');
+    }
+
+    /**
+     * Text for the customer of a payment that could not be started
+     */
+    private function notStartedText(): string
+    {
+        return $this->text('payneteasy_not_started', 'The payment could not be started. Please try again later or choose another payment method.');
+    }
+
 
     /**
      * Initiate a payment request.
@@ -763,9 +827,11 @@ class Payneteasy
                     throw new PaynetException('The answer to the card sale is not clear', ['unknown_result' => true]);
                 }
                 $reason_text = trim((string) ($pay_url_response['error-message'] ?? '')) ?: __('payneteasy_failed_get_payment_url');
+                // The reason of the gateway goes to the log (the exception message) only; the shop
+                // shows reason_text to the customer
                 throw new PaynetException($reason_text, [
                     'order_status' => $this->processor_params['statuses']['failed'] ?? OrderStatuses::FAILED,
-                    'reason_text' => $reason_text
+                    'reason_text' => $this->notStartedText()
                 ]);
             }
 
@@ -804,7 +870,7 @@ class Payneteasy
                 $this->changePaymentStatusLocked();
                 $current_order_status = $this->getCurrentOrderStatus();
                 if ($current_order_status === $this->processor_params['statuses']['failed']) {
-                    $this->unpleasantEnding(trim($payment_status_data['error-message'] ?? ''));
+                    $this->unpleasantEnding($this->declinedText());
                 } else {
                     fn_order_placement_routines('route', $this->order_id, false);
                 }
@@ -837,8 +903,10 @@ class Payneteasy
     {
         // Only the form of this order, and only while no sale was started after it was shown
         if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !$this->isCardFormTokenValid((string) ($_POST['payneteasy_card'] ?? ''))) {
-            // Not the form of this order: nothing is changed, the cart is kept
-            fn_set_notification('E', __('error'), __('payneteasy_payment_failed'));
+            // Not the form of this order, or a form shown before a sale of the order was started
+            // (a second submit, which may be paid): nothing is changed, the cart is kept. The
+            // request is not checked yet, so the text says nothing about the order.
+            fn_set_notification('E', __('error'), $this->unknownResultText());
             fn_redirect(fn_url('', 'C', 'current'));
             return;
         }
@@ -1244,10 +1312,24 @@ class Payneteasy
             return;
         }
 
+        // The return of the customer could not be checked (gateway or network error): the
+        // payment may be made. The order is not changed and the cart is not cleared as for a
+        // declined payment; the customer is told not to pay again.
+        if ($this->mode === 'return') {
+            // The order page, not the placement routines: for an order that is not finished they
+            // would show a placement error and send the customer to pay again
+            if ($this->isOrderOfCurrentCustomer()) {
+                fn_set_notification('W', __('warning'), $this->unknownResultText());
+            }
+            fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+            return;
+        }
+
         // Set payment response for failure.
         $pp_response['order_status'] = $context['order_status'] ?? OrderStatuses::FAILED;
-        // The exception text (e.g. of cURL) is in the log only
-        $pp_response['reason_text'] = $context['reason_text'] ?? __('payneteasy_payment_failed');
+        // The exception text (e.g. of cURL) is in the log only. The shop shows reason_text to the
+        // customer: a fixed text; the reason of the gateway is for the merchant
+        $pp_response['reason_text'] = $context['reason_text'] ?? $this->notStartedText();
 
         // A failed notification (bad order id, foreign order, gateway or network
         // error) says nothing about the payment: only fail the order while
@@ -1256,8 +1338,9 @@ class Payneteasy
             $this->setOrUpdateOrderStatus($pp_response);
         }
 
-        if ($this->mode === 'return' || $this->mode === 'card') {
-            $this->unpleasantEnding($pp_response['reason_text']);
+        if ($this->mode === 'card') {
+            // The reason (of the gateway or the shop) is in the log and the payment data only
+            $this->unpleasantEnding($this->notStartedText());
         }
         elseif ($this->mode === 'webhook') {
             // The payment could not be checked (gateway or network error): the
@@ -1271,7 +1354,7 @@ class Payneteasy
     /**
      * Clears the cart, sets the error text and redirects to the home page
      *
-     * @param string $reason_text Error text
+     * @param string $reason_text One of the fixed texts for the customer, never a text of the gateway
      *
      * @return void
      */
@@ -1279,12 +1362,10 @@ class Payneteasy
     {
         // The cart and the reason text belong to the customer of the order;
         // any other visitor gets a general message.
+        // The outcome of the payment is shown to the customer of the order only
         if ($this->isOrderOfCurrentCustomer()) {
             fn_clear_cart(Tygh::$app['session']['cart']);
-            // The reason comes from the gateway: shown as text, not as HTML
             fn_set_notification('E', __('error'), htmlspecialchars($reason_text, ENT_QUOTES, 'UTF-8'));
-        } else {
-            fn_set_notification('E', __('error'), __('payneteasy_payment_failed'));
         }
         fn_redirect(fn_url('', 'C', 'http'));
     }
