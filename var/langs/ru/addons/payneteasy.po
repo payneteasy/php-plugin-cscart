@@ -186,3 +186,11 @@ msgstr "Сейчас не удаётся проверить оплату. Поп
 msgctxt "Languages::payneteasy_https_required"
 msgid "Card payment needs a secure (https) connection."
 msgstr "Для оплаты картой нужно защищённое соединение (https)."
+
+msgctxt "Languages::payneteasy_payment_declined"
+msgid "The payment was declined. Please try again or choose another payment method."
+msgstr "Платёж отклонён. Попробуйте ещё раз или выберите другой способ оплаты."
+
+msgctxt "Languages::payneteasy_not_started"
+msgid "The payment could not be started. Please try again later or choose another payment method."
+msgstr "Не удалось начать оплату. Попробуйте позже или выберите другой способ оплаты."

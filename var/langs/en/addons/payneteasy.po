@@ -190,3 +190,11 @@ msgstr "The payment cannot be checked now. Please try again later."
 msgctxt "Languages::payneteasy_https_required"
 msgid "Card payment needs a secure (https) connection."
 msgstr "Card payment needs a secure (https) connection."
+
+msgctxt "Languages::payneteasy_payment_declined"
+msgid "The payment was declined. Please try again or choose another payment method."
+msgstr "The payment was declined. Please try again or choose another payment method."
+
+msgctxt "Languages::payneteasy_not_started"
+msgid "The payment could not be started. Please try again later or choose another payment method."
+msgstr "The payment could not be started. Please try again later or choose another payment method."
