@@ -11,6 +11,9 @@ use Tygh\Enum\OrderStatuses,
 
 class Payneteasy
 {
+    /** TRUE when the attempts table has the column of the mark time */
+    private static $hasCreated = false;
+
     private string $order_id;
     private array $order_info;
     private array $processor_params;
@@ -251,6 +254,12 @@ class Payneteasy
             // answer was lost
             if ($this->mode === 'webhook') {
                 $this->adoptCallbackAttempt();
+            }
+
+            // A card sale without an answer: for the customer the gateway is asked for it by
+            // the order number (a signed notification brings its id itself)
+            if ($may_ask && $this->mode === 'return') {
+                $this->resolveLostSale();
             }
 
             // One request at a time changes the order. A request that cannot get
@@ -793,6 +802,7 @@ class Payneteasy
         // yet: it is recorded and no new form is made. While the earlier attempts
         // cannot be checked, no new form is made either.
         if ($this->processor_params['payment_method'] == 'form') {
+            $this->resolveLostSale();
             try {
                 $prior = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
             } catch (\Throwable $e) {
@@ -942,6 +952,9 @@ class Payneteasy
                 fn_order_placement_routines('route', $this->order_id, false);
                 return;
             }
+
+            // A card sale without an answer: the gateway is asked for it by the order number
+            $this->resolveLostSale();
 
             // The earlier attempts must be checked before a new sale: if the gateway
             // cannot be asked now, no sale is sent and the customer may try later
@@ -1222,7 +1235,7 @@ class Payneteasy
             $this->markerId = (int) db_query('INSERT INTO ?:payneteasy_payments ?e', [
                 'paynet_order_id' => 0,
                 'merchant_order_id' => (int) $this->order_id,
-            ]);
+            ] + (self::$hasCreated ? ['created' => time()] : []));
             if ($this->markerId <= 0) {
                 throw new PaynetException('The mark of the sale was not stored');
             }
@@ -1550,6 +1563,18 @@ class Payneteasy
         if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'final_status'")) {
             db_query('ALTER TABLE ?:payneteasy_payments ADD final_status varchar(16) DEFAULT NULL');
         }
+
+        // The time of the mark of a card sale without an answer (0: a mark of an earlier version).
+        // Without the column the marks are written as before and the lookup is not used.
+        try {
+            if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'created'")) {
+                db_query('ALTER TABLE ?:payneteasy_payments ADD created int unsigned NOT NULL DEFAULT 0');
+            }
+            self::$hasCreated = (bool) db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'created'");
+        } catch (\Throwable $e) {
+            self::$hasCreated = false;
+            $this->logger->error(__FUNCTION__ . ' > the column of the mark time was not added (' . get_class($e) . ')');
+        }
     }
 
 
@@ -1633,6 +1658,139 @@ class Payneteasy
                                 $this->processor_params['logging']
                             ) $logger->writeToFile($message);
                         }, PaynetLogger::LOG_LEVEL_DEBUG);
+    }
+
+
+    /**
+     * A card sale of the order without an answer (a mark without a gateway id): the gateway is
+     * asked for the sale by the order number (a status request without the gateway id), under
+     * the lock of the order.
+     * - A sale of this order that the order does not know yet, of the order amount and currency,
+     *   created around the time of the mark, gets the mark; its result is applied as usual.
+     * - When the gateway has no other sale of the order and the mark is at least 30 minutes old,
+     *   the marks are removed: the order may be paid again.
+     * - Any other answer (several sales with this number, no answer) leaves the mark.
+     * The merchant gets a note in the staff notes of the order.
+     */
+    private function resolveLostSale(): void
+    {
+        $this->ensurePaymentsTable();
+        if (!self::$hasCreated) {
+            return;
+        }
+        $mark = db_get_row('SELECT id, created FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', $this->order_id);
+        if (empty($mark)) {
+            return;
+        }
+
+        $lock_name = $this->getOrderLockName();
+        if ((int) db_get_field('SELECT GET_LOCK(?s, ?i)', $lock_name, 30) !== 1) {
+            return;
+        }
+
+        try {
+            $mark = db_get_row('SELECT id, created FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', $this->order_id);
+            if (empty($mark)) {
+                return;
+            }
+
+            // A mark of an earlier version has no time (0). At its first lookup it gets the time of that
+            // lookup, stored minus 10^9 seconds so that it stays known as an old mark: the time of its
+            // lost request is not known, so no sale is attached to it, and the 30 minutes run from the
+            // first lookup. A real time is always above 10^9 (2001).
+            $since = (int) ($mark['created'] ?? 0);
+            $legacy = $since < 1000000000;
+            if ($since <= 0) {
+                $since = time();
+                db_query('UPDATE ?:payneteasy_payments SET created = ?i WHERE id = ?i', $since - 1000000000, (int) $mark['id']);
+            } elseif ($legacy) {
+                $since += 1000000000;
+            }
+
+            $login = (string) $this->processor_params['login'];
+            $data = ['login' => $login, 'client_orderid' => (string) $this->order_id];
+            $data['control'] = $this->signString($login . $this->order_id, $this->processor_params['control_key']);
+            try {
+                $response = $this->getPaynetApi()->status(
+                    $data,
+                    $this->processor_params['payment_method'],
+                    $this->processor_params['sandbox'],
+                    $this->processor_params['sandbox'] ? $this->processor_params['sandbox_url'] : $this->processor_params['live_url'],
+                    $this->processor_params['endpoint_id']
+                );
+            } catch (\Throwable $e) {
+                $this->logger->error(__FUNCTION__ . ' > the sale was not looked up (' . get_class($e) . ')', ['order_id' => $this->order_id]);
+                return;
+            }
+
+            $field = function (string $name) use ($response): string {
+                return isset($response[$name]) && is_scalar($response[$name]) ? trim((string) $response[$name]) : '';
+            };
+            if ($field('merchant-order-id') !== (string) $this->order_id) {
+                return;
+            }
+
+            $paynet_order_id = $field('paynet-order-id');
+            $known = preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) && (bool) db_get_field(
+                'SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1',
+                $this->order_id,
+                $paynet_order_id
+            );
+
+            if (preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) && !$known) {
+                // The same order number may belong to another shop on the endpoint or to an old
+                // database: only the sale of the amount and currency of this order, created around
+                // the time of its mark, is taken (the gateway gives the time with its zone)
+                $created = strtotime($field('transaction-date'));
+                if ($legacy || strtolower($field('transaction-type')) !== 'sale' || !$this->isPaidInFull($response)
+                    || !$created || $created < $since - 600 || $created > $since + 3600) {
+                    $this->addStaffNote('PaynetEasy: the payment ' . $paynet_order_id . ' with the number of this order was found in the gateway, but it is not the sale of the request of this order (operation, amount, currency or time). It was not attached: check the payments in the PaynetEasy account.');
+                    return;
+                }
+
+                db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i AND paynet_order_id = 0', $paynet_order_id, (int) $mark['id']);
+                $this->addStaffNote('PaynetEasy: the card payment ' . $paynet_order_id . ' of this order, whose request got no answer, was found in the gateway and attached to the order.');
+                return;
+            }
+
+            // The only sale of this number is an attempt the order knows (several sales are
+            // answered without an id), or the gateway has no sale of the order
+            $none = $known || ($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND');
+            if (!$none) {
+                $this->logger->error(__FUNCTION__ . ' > the sale was not found by the order number: '
+                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)), ['order_id' => $this->order_id]);
+                return;
+            }
+            if (time() - $since < 1800) {
+                return;
+            }
+
+            // The checked mark and older ones: a mark written meanwhile stays
+            db_query('DELETE FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = 0 AND id <= ?i', $this->order_id, (int) $mark['id']);
+            $this->addStaffNote('PaynetEasy: the card payment request of this order got no answer, and the gateway has no payment of it. The order can be paid again.');
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > ' . get_class($e), ['order_id' => $this->order_id]);
+        } finally {
+            db_get_field('SELECT RELEASE_LOCK(?s)', $lock_name);
+        }
+    }
+
+
+    /**
+     * A note in the staff notes of the order (not shown to the customer), once per text
+     */
+    private function addStaffNote(string $text): void
+    {
+        try {
+            db_query(
+                "UPDATE ?:orders SET details = CONCAT(IFNULL(details, ''), IF(IFNULL(details, '') = '', '', '\n'), ?s) WHERE order_id = ?i AND LOCATE(?s, IFNULL(details, '')) = 0",
+                $text,
+                $this->order_id,
+                $text
+            );
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the note was not saved (' . get_class($e) . ')', ['order_id' => $this->order_id]);
+        }
     }
 
 
