@@ -14,6 +14,9 @@ class Payneteasy
     /** TRUE when the attempts table has the column of the mark time */
     private static $hasCreated = false;
 
+    /** TRUE when the attempts table has the columns of the time of the last status request and of a stored approval */
+    private static $hasChecked = false;
+
     private string $order_id;
     private array $order_info;
     private array $processor_params;
@@ -44,6 +47,53 @@ class Payneteasy
      * True when the last status check gave no usable result for an attempt of the order
      */
     private $status_unknown = false;
+
+    /** Status of each attempt (by gateway id) in the last check of the order ('unknown' when it could not be read, 'conflict' for a pending signed approval) */
+    private $attempt_statuses = [];
+
+    /** Gateway ids of attempts read from the gateway in the last check of the order (not a stored result) */
+    private $fresh_ids = [];
+
+    /** Gateway id of the attempt a signed notification names: it is checked first */
+    private $notified_id = '';
+
+    /** Status the signed notification reports */
+    private $notified_status = '';
+
+    /** Gateway ids of pending signed approvals that the gateway reports as a confirmed decline */
+    private $conflict_declines = [];
+
+    /** Gateway id of the attempt a signed notification reports approved: a decline of it is not stored */
+    private $approval_notified_id = '';
+
+    // Work of one check of the order: status requests for attempts without a stored result, and seconds
+    private const STATUS_REQUESTS_PER_CHECK = 5;
+    private const STATUS_CHECK_SECONDS = 20;
+
+    /** Time by which the status requests of a notification end (0: each check has its own) */
+    private $deadline = 0.0;
+
+    /** Status of the gateway found by the last status check of the order (under its lock) */
+    private $checked_status = '';
+
+    /** Status answer of the last status check of the order (under its lock) */
+    private $checked_data = [];
+
+    /** True when the last status check had a final status for the order but the order did not take it */
+    private $status_not_applied = false;
+
+    // Customer texts used when the language variables cannot be read
+    private const TEXT_UNKNOWN = 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.';
+    private const TEXT_NOT_STARTED = 'The payment could not be started. Please try again later or choose another payment method.';
+
+    /** True once an earlier sale of the order was found approved or processing before a new one */
+    private bool $priorSale = false;
+
+    /** True once the earlier attempts of the order were checked and none may be paid */
+    private bool $noPriorSale = false;
+
+    // Final statuses a gateway notification can report
+    private const NOTIFIED_FINAL = ['approved', 'declined', 'filtered', 'error'];
 
     // Requests that may ask the gateway, per client address and window (seconds)
     private const REQUEST_LIMIT = 60;
@@ -97,7 +147,7 @@ class Payneteasy
                 ($this->mode === 'return') ? ['request_data' => $this->getLoggedRequestFields()] : ['php_input' => json_decode(file_get_contents('php://input'))]
             );
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             // Handle exception and log error
             $this->logger->error(sprintf(
                 __FUNCTION__ . ' > PaynetEasy exception : %s;',
@@ -152,7 +202,7 @@ class Payneteasy
         }
 
         if (empty($this->order_id)) {
-            throw new \Exception(__('payneteasy_order_id_not_found'));
+            throw new PaynetException(__('payneteasy_order_id_not_found'), ['invalid_request' => true]);
         }
     }
 
@@ -171,7 +221,7 @@ class Payneteasy
 
         // Retrieve order information based on the order ID.
         if (empty($this->order_info)) {
-            throw new \Exception(__('payneteasy_order_not_found'));
+            throw new PaynetException(__('payneteasy_order_not_found'), ['invalid_request' => true]);
         }
     }
 
@@ -196,7 +246,7 @@ class Payneteasy
             $payment_id
         );
         if ($processor_script !== 'payneteasy.php') {
-            throw new \Exception(__('payneteasy_empty_processor_params'));
+            throw new PaynetException(__('payneteasy_empty_processor_params'), ['invalid_request' => true]);
         }
 
         if (empty($this->processor_params) && !empty($payment_id) && $payment_method_data = fn_get_payment_method_data($payment_id)) {
@@ -204,7 +254,7 @@ class Payneteasy
         }
 
         if (empty($this->processor_params)) {
-            throw new \Exception(__('payneteasy_empty_processor_params'));
+            throw new PaynetException(__('payneteasy_empty_processor_params'), ['invalid_request' => true]);
         }
     }
 
@@ -222,7 +272,11 @@ class Payneteasy
     public function handleResponse(): void
     {
         if ($this->mode === 'card') {
-            $this->handleCardForm();
+            try {
+                $this->handleCardForm();
+            } catch (\Throwable $e) {
+                $this->failSafe($e);
+            }
             exit;
         }
 
@@ -252,8 +306,9 @@ class Payneteasy
 
             // A signed notification may bring the gateway id of a card sale whose
             // answer was lost
+            $notified_attempt = ['id' => '', 'status' => '', 'data' => [], 'known' => false];
             if ($this->mode === 'webhook') {
-                $this->adoptCallbackAttempt();
+                $notified_attempt = $this->adoptCallbackAttempt();
             }
 
             // A card sale without an answer: for the customer the gateway is asked for it by
@@ -267,8 +322,7 @@ class Payneteasy
             // the gateway is asked to repeat the notification.
             $checked = $may_ask && $this->changePaymentStatusLocked();
             if ($may_ask && !$checked && $this->mode === 'webhook') {
-                http_response_code(503);
-                die('busy');
+                $this->answerRetry('busy');
             }
 
             if ($this->mode === 'return') {
@@ -310,12 +364,136 @@ class Payneteasy
                 }
             }
             elseif ($this->mode === 'webhook') {
+                // 200 means the notification is processed (also when it is left to the merchant
+                // with a note). A notification of a sale still in progress is answered 200.
+                $notified = isset($_REQUEST['status']) && is_scalar($_REQUEST['status']) ? trim((string) $_REQUEST['status']) : '';
+                if (in_array($notified, self::NOTIFIED_FINAL, true) && $this->isSignedCallback()) {
+                    $this->answerNotification($notified_attempt, $notified);
+                }
                 die('ok');
             }
 
         } catch (\Throwable $e) {
-            $this->executeErrorScenario($e);
+            try {
+                $this->executeErrorScenario($e);
+            } catch (\Throwable $e) {
+                $this->failSafe($e);
+            }
         }
+    }
+
+
+    /**
+     * Answers a signed gateway notification that could not be processed now: the gateway repeats it.
+     *
+     * @param string $body
+     *
+     * @return void
+     */
+    private function answerRetry(string $body): void
+    {
+        http_response_code(503);
+        header('Retry-After: 60');
+        die($body);
+    }
+
+
+    /**
+     * Answers a signed notification with a final status. Returns when it is processed (the
+     * caller answers 200), including a result left to the merchant with a note. Otherwise
+     * answers and ends the request:
+     * - an id the order does not know: 503 when it could not be read, else 400;
+     * - the check of the order under its lock has no final status of that attempt that agrees
+     *   with the notification (not read, still processing, a decline for a notified approval),
+     *   or a clear result (paid, failed, or the result of the only attempt) was not recorded: 503.
+     *
+     * @param array  $attempt  The attempt the notification names, from adoptCallbackAttempt()
+     * @param string $notified The status the notification reports
+     *
+     * @return void
+     */
+    private function answerNotification(array $attempt, string $notified): void
+    {
+        $context = ['order_id' => $this->order_id, 'notified' => $notified, 'paynet_order_id' => $attempt['id']];
+
+        // An id the order does not know: the lookup (to attach it to a card sale without an
+        // answer) could not read it, or it is not an attempt of the order
+        if (!$attempt['known']) {
+            if (!in_array((string) $attempt['status'], array_merge(self::NOTIFIED_FINAL, ['refunded']), true)) {
+                $this->logger->error(__FUNCTION__ . ' > the attempt of the notification could not be read, the gateway is asked to repeat it: ', $context);
+                $this->answerRetry('retry');
+            }
+            $this->logger->error(__FUNCTION__ . ' > the attempt of the notification is not an attempt of the order: ', $context);
+            http_response_code(400);
+            die('error');
+        }
+
+        // The check under the lock gives the status of the attempt: read from the gateway now, or
+        // a stored decline or refund (they do not change). It must be final and agree with the
+        // notification (an approval: approved, or refunded for a refund; a decline: a decline).
+        // Other attempts do not matter here: they are decided by their own notifications and checks
+        // A pending signed approval that the gateway reports as a confirmed decline: the status was
+        // read and is final, so the notification (approval or decline) is processed; the attempt
+        // stays in conflict (no new sale, the order as it is) and the merchant has a note
+        $checked = (string) ($this->attempt_statuses[(string) $attempt['id']] ?? '');
+        if (!$this->status_not_applied && $checked === 'conflict' && in_array((string) $attempt['id'], $this->conflict_declines, true)) {
+            return;
+        }
+        // A decline of another operation of a payment whose state is final and known (refunded, or
+        // approved as the gateway reports now, e.g. a declined refund) does not change it: processed
+        if (!$this->status_not_applied && $notified !== 'approved' && ($checked === 'refunded'
+                || ($checked === 'approved' && in_array((string) $attempt['id'], $this->fresh_ids, true)))) {
+            $this->addStaffNote('PaynetEasy: a declined operation was reported for the payment ' . $attempt['id']
+                . ', which stays ' . $checked . '.');
+            return;
+        }
+        $agrees = $notified === 'approved' ? in_array($checked, ['approved', 'refunded'], true) : in_array($checked, self::FINAL_DECLINED, true);
+        $read = in_array((string) $attempt['id'], $this->fresh_ids, true) || $checked !== 'approved';
+        if ($this->status_not_applied || !$agrees || !$read) {
+            $context['checked'] = $checked;
+            $this->logger->error(__FUNCTION__ . ' > the result of the notification is not recorded yet, the gateway is asked to repeat it: ', $context);
+            $this->answerRetry('retry');
+        }
+    }
+
+
+    /**
+     * The last answer of an entry point after an error the usual handling did not cover:
+     * no server error page. The gateway is asked to repeat its notification; the customer
+     * gets a fixed text, never one that invites to pay again when a sale may exist.
+     *
+     * @param \Throwable $e
+     *
+     * @return void
+     */
+    public function failSafe(\Throwable $e): void
+    {
+        try {
+            $this->logger->error(__FUNCTION__ . ' > ' . get_class($e) . ': ' . $e->getMessage(), [
+                'order_id' => $this->order_id
+            ]);
+        } catch (\Throwable $ignored) {
+        }
+
+        if ($this->mode === 'webhook') {
+            $this->answerRetry('error');
+        }
+
+        // A sale may exist until the check of the earlier attempts found none
+        $sale_may_exist = !$this->noPriorSale || $this->mode === 'return' || $this->markerId > 0 || $this->attemptStored
+            || $this->priorSale || $this->status_unknown;
+        $text = $sale_may_exist ? self::TEXT_UNKNOWN : self::TEXT_NOT_STARTED;
+        $order_page = $this->mode === 'return' && $this->order_id !== '';
+        try {
+            // Translations need the database, which may be the cause of the error
+            $text = $sale_may_exist ? $this->unknownResultText() : $this->notStartedText();
+            fn_set_notification('E', __('error'), htmlspecialchars($text, ENT_QUOTES, 'UTF-8'));
+            fn_redirect(fn_url($order_page ? 'orders.details?order_id=' . (int) $this->order_id : '', 'C', 'current'));
+        } catch (\Throwable $ignored) {
+            header('Content-Type: text/html; charset=utf-8');
+            echo htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
+        }
+        exit;
     }
 
 
@@ -326,6 +504,8 @@ class Payneteasy
      */
     private function changePaymentStatusLocked(): bool
     {
+        $this->checked_status = '';
+        $this->checked_data = [];
         $lock_name = $this->getOrderLockName();
 
         // The lock belongs to the database connection, so it is also released
@@ -368,9 +548,13 @@ class Payneteasy
      */
     private function changePaymentStatus(): void
     {
+        $this->status_not_applied = false;
+
         // Get the current payment status
         $payment_status_data = $this->getPaymentStatusData($this->order_id);
         $payment_status = trim($payment_status_data['status'] ?? '');
+        $this->checked_status = $payment_status;
+        $this->checked_data = $payment_status_data;
         $payment_id = db_get_field("SELECT payment_id FROM ?:orders WHERE order_id = ?i", $this->order_id);
         if (empty($this->processor_params) && !empty($payment_id) && $payment_method_data = fn_get_payment_method_data($payment_id)) {
             $this->processor_params = $payment_method_data['processor_params'];
@@ -440,7 +624,7 @@ class Payneteasy
                 $current_order_status !== 'O' &&
                 $this->getAppliedOrderStatus() !== 'O'
             ) {
-                $this->setOrUpdateOrderStatus([
+                $this->status_not_applied = !$this->setOrUpdateOrderStatus([
                     'order_status' => 'O',
                     'reason_text' => 'Paid amount does not match the order'
                 ]);
@@ -501,12 +685,15 @@ class Payneteasy
 
         if (!empty($order_status_data)) {
             if ($current_order_status !== $order_status_data['order_status']) {
-                $this->setOrUpdateOrderStatus([
+                // The status counts as recorded only when the order took it
+                $applied = $this->setOrUpdateOrderStatus([
                     'order_status' => $order_status_data['order_status'],
                     'reason_text' => $order_status_data['reason_text']
                 ]);
 
 //                if (isset($order_status_data['fnc'])) $order_status_data['fnc']();
+
+                $this->status_not_applied = !$applied;
             }
         } elseif ($current_order_status !== $failed_status) {
             $this->setOrUpdateOrderStatus([
@@ -525,6 +712,17 @@ class Payneteasy
 
     /**
      * Gets the order status from the PAYNET API.
+     *
+     * One attempt: its own status, as before (an approved refund as 'refunded'). Several attempts
+     * (a customer may pay again after a decline, or in another tab) give a result only in two
+     * clear cases:
+     * - an approved sale that covers the order amount and currency: the first such approval
+     *   (more of them: a note about an extra payment);
+     * - every attempt is a confirmed decline of the sale: the latest decline.
+     * A sale still processing next to declined ones gives 'processing'. Anything else (a refund of
+     * any attempt, an approval for another amount or currency, an answer that cannot be used, a
+     * card sale without an answer) gives 'unknown': the order is left as it is and the merchant
+     * gets a note per payment.
      *
      * @return array
      */
@@ -545,151 +743,474 @@ class Payneteasy
             $this->processor_params = $payment_method_data['processor_params'];
         }
 
-        $action_url = $this->processor_params['live_url'];
-        if ($this->processor_params['sandbox'])
-            $action_url = $this->processor_params['sandbox_url'];
-
-        // A customer may pay again after a declined attempt, or in another tab:
-        // check all attempts of the order, newest first. An approved attempt wins,
-        // then a processing one, otherwise the latest attempt.
+        // Every attempt of the order, newest first, each by its own gateway id. Without an attempt
+        // there is nothing to ask: a status request without the gateway id is answered by the
+        // merchant order number, which may belong to a transaction of another shop or of an
+        // earlier database
         $this->ensurePaymentsTable();
         $attempts = db_get_array(
-            'SELECT id, paynet_order_id, final_status FROM ?:payneteasy_payments WHERE merchant_order_id = ?i ORDER BY id DESC LIMIT 20',
+            'SELECT id, paynet_order_id, final_status' . (self::$hasChecked ? ', checked, final_amount' : '') . ' FROM ?:payneteasy_payments WHERE merchant_order_id = ?i ORDER BY id DESC',
             $order_id
         );
-
-        $latest = null;
-        $processing = null;
-        $response = [];
-        $unknown = false;
-        // An attempt whose answer can not be used (not about it, an error, an unknown
-        // status) may be paid: no decline is concluded from the other attempts
-        $unclear = false;
-
-        // Without an attempt there is nothing to ask: a status request without the
-        // gateway id is answered by the merchant order number, which may belong to
-        // a transaction of another shop or of an earlier database
+        $this->attempt_statuses = [];
+        $this->fresh_ids = [];
+        $this->conflict_declines = [];
+        // Several rows may name the same payment: each gateway id once
+        $unique = [];
         foreach ($attempts ?: [] as $row) {
             $paynet_order_id = (string) $row['paynet_order_id'];
-
-            // A card sale without an answer: there is no gateway id to ask about
-            if ((int) $row['id'] > 0 && $paynet_order_id === '0') {
-                $unknown = true;
-                continue;
-            }
-
-            // An attempt the gateway has already declined does not change any more:
-            // its stored status is used and the gateway is not asked again.
-            $final_status = trim((string) ($row['final_status'] ?? ''));
-            if (in_array($final_status, self::FINAL_DECLINED, true)) {
-                if ($latest === null) {
-                    $latest = [
-                        'type' => 'status-response',
-                        'status' => $final_status,
-                        'paynet-order-id' => $paynet_order_id,
-                        'merchant-order-id' => (string) $order_id,
-                    ];
-                }
-                continue;
-            }
-
-            $data = [
-                'login' => $this->processor_params['login'],
-                'client_orderid' => (string)$order_id,
-                'orderid' => (string)$paynet_order_id,
-            ];
-            $data['control'] = $this->signStatusRequest($data, $this->processor_params['login'], $this->processor_params['control_key']);
-
-            $attempt = $this->getPaynetApi()->status(
-                $data,
-                $this->processor_params['payment_method'],
-                $this->processor_params['sandbox'],
-                $action_url,
-                $this->processor_params['endpoint_id']
-            );
-
-            // Logging output
-            $this->logger->debug(
-                __FUNCTION__ . ' > getOrderInfo - OUTPUT: ', [
-                'paynet_order_id' => $paynet_order_id,
-                'response' => $attempt
-            ]);
-
-            // The gateway answers for any transaction id: use only answers about this
-            // attempt of this order
-            if (trim((string) ($attempt['merchant-order-id'] ?? '')) !== (string) $order_id
-                || trim((string) ($attempt['paynet-order-id'] ?? '')) !== $paynet_order_id) {
-                $unclear = true;
-                continue;
-            }
-
-            // An approved refund (reversal) of the sale is not a payment: the money
-            // went back to the customer
-            if (trim((string) ($attempt['status'] ?? '')) === 'approved'
-                && !in_array(strtolower(trim((string) ($attempt['transaction-type'] ?? ''))), ['', 'sale'], true)) {
-                $attempt['status'] = 'refunded';
-            }
-
-            $status = trim((string)($attempt['status'] ?? ''));
-
-            // Only a declined sale of this order: a declined refund leaves the sale paid
-            if (
-                (int) $row['id'] > 0 &&
-                in_array($status, self::FINAL_DECLINED, true) &&
-                trim((string) ($attempt['type'] ?? '')) === 'status-response' &&
-                trim((string) ($attempt['merchant-order-id'] ?? '')) === (string) $order_id &&
-                trim((string) ($attempt['paynet-order-id'] ?? '')) === $paynet_order_id &&
-                in_array(strtolower(trim((string) ($attempt['transaction-type'] ?? ''))), ['', 'sale'], true)
-            ) {
-                db_query('UPDATE ?:payneteasy_payments SET final_status = ?s WHERE id = ?i', $status, (int) $row['id']);
-            }
-
-            if ($status === 'approved') {
-                return $attempt;
-            }
-            if ($status === 'processing' && $processing === null) {
-                $processing = $attempt;
-            }
-            if (!in_array($status, array_merge(['approved', 'processing', 'refunded'], self::FINAL_DECLINED), true)) {
-                $unclear = true;
-            }
-            if ($latest === null) {
-                $latest = $attempt;
+            if ($paynet_order_id === '0' || !isset($unique[$paynet_order_id])) {
+                $unique[$paynet_order_id === '0' ? 'mark' . $row['id'] : $paynet_order_id] = $row;
             }
         }
 
-        if ($processing === null && ($unknown || $unclear)) {
+        // A stored decline or refund is final: the gateway is not asked again. The others are asked
+        // within the bounds of one check (requests, seconds), in this order: the attempt the
+        // notification names; one stored approval that covers the order (asked longest ago), so
+        // that a known approval is confirmed and can pay the order; the attempts without a stored
+        // result (also one in conflict with a signed approval); the other stored approvals (they
+        // may have been refunded since). Within each group the one asked longest ago first, so
+        // that repeated checks reach them all; a stored approval not asked now keeps its result.
+        $to_ask = [];
+        $position = 0;
+        $covering_asked = false;
+        foreach ($unique as $row) {
+            $paynet_order_id = (string) $row['paynet_order_id'];
+            $final_status = trim((string) ($row['final_status'] ?? ''));
+            $position++;
+            // A stored decline or refund is not asked again, except for the attempt a notification
+            // names when the notification does not agree with it (e.g. a declined refund of a refund)
+            $stored_final = in_array($final_status, array_merge(['refunded'], self::FINAL_DECLINED), true);
+            if ($paynet_order_id === '0' || ($stored_final && !($paynet_order_id === $this->notified_id
+                && !in_array($final_status, $this->notified_status === 'approved' ? ['approved', 'refunded'] : self::FINAL_DECLINED, true)))) {
+                continue;
+            }
+            $group = $final_status === 'approved' ? 3 : 2;
+            if ($group === 3 && $this->isPaidInFull($this->storedApproval($row, $order_id))) {
+                $group = 1;
+            }
+            $to_ask[$paynet_order_id] = [$paynet_order_id === $this->notified_id ? 0 : $group, (int) ($row['checked'] ?? 0), $position];
+        }
+        // Only one stored covering approval goes before the others; the rest wait with the approvals
+        asort($to_ask);
+        foreach ($to_ask as $paynet_order_id => $priority) {
+            if ($priority[0] === 1) {
+                if ($covering_asked) {
+                    $to_ask[$paynet_order_id][0] = 3;
+                }
+                $covering_asked = true;
+            }
+        }
+        asort($to_ask);
+        $answers = [];
+        $requests = 0;
+        $deadline = $this->deadline > 0 ? $this->deadline : microtime(true) + self::STATUS_CHECK_SECONDS;
+        foreach (array_keys($to_ask) as $paynet_order_id) {
+            $paynet_order_id = (string) $paynet_order_id;
+            $notified = $paynet_order_id === $this->notified_id;
+            $remaining = $deadline - microtime(true);
+            if ($remaining < 1 || (!$notified && $requests >= self::STATUS_REQUESTS_PER_CHECK)) {
+                // Not asked now: a stored approval keeps its result, any other attempt is not known
+                continue;
+            }
+            $requests += $notified ? 0 : 1;
+            try {
+                // Each request ends within the time left
+                $answers[$paynet_order_id] = $this->readAttemptStatus($paynet_order_id, $remaining);
+            } catch (\Throwable $e) {
+                // One attempt: the check fails as before. Next to other attempts the others still
+                // count; this one is not known now (no note: it is temporary)
+                if (count($unique) === 1) {
+                    throw $e;
+                }
+                $this->logger->error(__FUNCTION__ . ' > the status of an attempt was not read (' . get_class($e) . ')', [
+                    'order_id' => $order_id,
+                    'paynet_order_id' => $paynet_order_id
+                ]);
+            }
+            if (self::$hasChecked) {
+                db_query('UPDATE ?:payneteasy_payments SET checked = ?i WHERE merchant_order_id = ?i AND paynet_order_id = ?s', time(), $order_id, $paynet_order_id);
+            }
+        }
+
+        $results = [];
+        foreach ($unique as $row) {
+            $paynet_order_id = (string) $row['paynet_order_id'];
+
+            // A card sale without an answer: there is no gateway id to ask about
+            if ($paynet_order_id === '0') {
+                $results[] = ['id' => '0', 'status' => self::STATUS_UNKNOWN, 'sale' => true, 'data' => []];
+                continue;
+            }
+
+            // A stored result that was not asked again now
+            $final_status = trim((string) ($row['final_status'] ?? ''));
+            $attempt = $answers[$paynet_order_id] ?? null;
+            if ($attempt === null && in_array($final_status, array_merge(['approved', 'refunded'], self::FINAL_DECLINED), true)) {
+                $this->attempt_statuses[$paynet_order_id] = $final_status;
+                $results[] = ['id' => $paynet_order_id, 'status' => $final_status, 'sale' => $final_status !== 'refunded', 'cached' => true,
+                    'data' => $this->storedApproval($row, $order_id)];
+                continue;
+            }
+
+            // A decline that contradicts a signed approval (now or before) is not a result, and a
+            // pending signed approval stays unresolved (also while the gateway reports processing)
+            // until the gateway confirms an approval or a refund: the attempt stays in conflict
+            // (asked again by every check, no new sale, no new form), the order is not changed, the
+            // merchant gets a note next to other attempts
+            if ($attempt !== null && $attempt['confirmed']
+                && (($paynet_order_id === $this->approval_notified_id && $attempt['sale'] && in_array($attempt['status'], self::FINAL_DECLINED, true))
+                    || ($final_status === 'conflict' && !in_array($attempt['status'], ['approved', 'refunded'], true)))) {
+                $this->logger->error(__FUNCTION__ . ' > the gateway does not confirm a signed approval yet: ', [
+                    'order_id' => $order_id,
+                    'paynet_order_id' => $paynet_order_id,
+                    'status' => $attempt['status']
+                ]);
+                if ($final_status !== 'conflict') {
+                    // Never in place of a stored approval or refund: when another request stored one
+                    // meanwhile, that stored result is used
+                    db_query(
+                        "UPDATE ?:payneteasy_payments SET final_status = 'conflict' WHERE merchant_order_id = ?i AND paynet_order_id = ?s AND IFNULL(final_status, '') IN (?a)",
+                        $order_id, $paynet_order_id, array_merge([''], self::FINAL_DECLINED)
+                    );
+                    $stored = db_get_row(
+                        'SELECT paynet_order_id, final_status' . (self::$hasChecked ? ', final_amount' : '') . ' FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1',
+                        $order_id, $paynet_order_id
+                    );
+                    $stored_status = trim((string) ($stored['final_status'] ?? ''));
+                    if (in_array($stored_status, ['approved', 'refunded'], true)) {
+                        $this->attempt_statuses[$paynet_order_id] = $stored_status;
+                        $results[] = ['id' => $paynet_order_id, 'status' => $stored_status, 'sale' => $stored_status !== 'refunded', 'cached' => true,
+                            'data' => $this->storedApproval($stored, $order_id)];
+                        continue;
+                    }
+                }
+                if ($attempt['sale'] && in_array($attempt['status'], self::FINAL_DECLINED, true)) {
+                    // A confirmed decline against a signed approval: the merchant checks it
+                    $this->conflict_declines[] = $paynet_order_id;
+                    $this->addStaffNote('PaynetEasy: a signed approval for the payment ' . $paynet_order_id
+                        . ' is contradicted by a confirmed decline. Check the payment in the PaynetEasy account.');
+                }
+                $this->attempt_statuses[$paynet_order_id] = 'conflict';
+                $results[] = ['id' => $paynet_order_id, 'status' => 'conflict', 'sale' => true, 'data' => ['status' => self::STATUS_UNKNOWN]];
+                continue;
+            }
+            if ($attempt === null && $final_status === 'conflict') {
+                // A pending signed approval not asked now stays pending
+                $this->attempt_statuses[$paynet_order_id] = 'conflict';
+                $results[] = ['id' => $paynet_order_id, 'status' => 'conflict', 'sale' => true, 'data' => ['status' => self::STATUS_UNKNOWN]];
+                continue;
+            }
+            if ($attempt === null) {
+                $this->attempt_statuses[$paynet_order_id] = self::STATUS_UNKNOWN;
+                $results[] = ['id' => $paynet_order_id, 'status' => self::STATUS_UNKNOWN, 'sale' => true, 'data' => [], 'transient' => true];
+                continue;
+            }
+            $this->logger->debug(__FUNCTION__ . ' > getOrderInfo - OUTPUT: ', [
+                'paynet_order_id' => $paynet_order_id,
+                'response' => $attempt['data']
+            ]);
+
+            // The gateway answers for any transaction id: an answer not about this attempt of
+            // this order, or with an unknown status, may hide a payment
+            $status = $attempt['status'];
+            if (!$attempt['confirmed']) {
+                $status = self::STATUS_UNKNOWN;
+            } elseif (!in_array($status, array_merge(['approved', 'processing', 'refunded'], self::FINAL_DECLINED), true)) {
+                $status = self::STATUS_UNKNOWN;
+            }
+
+            // A declined refund leaves the sale as it was: its stored approval or refund stays the
+            // result of the attempt (the merchant gets a note), the decline answers the notification
+            if (!$attempt['sale'] && in_array($status, self::FINAL_DECLINED, true) && in_array($final_status, ['approved', 'refunded'], true)) {
+                $this->addStaffNote('PaynetEasy: a refund of the payment ' . $paynet_order_id . ' was declined by the gateway (the payment stays '
+                    . $final_status . ').');
+                $this->attempt_statuses[$paynet_order_id] = $status;
+                $this->fresh_ids[] = $paynet_order_id;
+                $results[] = ['id' => $paynet_order_id, 'status' => $final_status, 'sale' => $final_status !== 'refunded', 'cached' => true,
+                    'data' => $this->storedApproval($row, $order_id)];
+                continue;
+            }
+
+            // A final result is stored (a declined refund leaves the sale paid and is not). A write
+            // that lost against another request (e.g. a signed approval meanwhile) is not a result
+            if ($this->storeFinalResult($paynet_order_id, $attempt) === false) {
+                $this->logger->error(__FUNCTION__ . ' > the result of an attempt was not stored, another request changed it: ', [
+                    'order_id' => $order_id,
+                    'paynet_order_id' => $paynet_order_id,
+                    'status' => $status
+                ]);
+                $this->attempt_statuses[$paynet_order_id] = self::STATUS_UNKNOWN;
+                $results[] = ['id' => $paynet_order_id, 'status' => self::STATUS_UNKNOWN, 'sale' => true, 'data' => [], 'transient' => true];
+                continue;
+            }
+
+            $this->attempt_statuses[$paynet_order_id] = $status;
+            $this->fresh_ids[] = $paynet_order_id;
+            $results[] = ['id' => $paynet_order_id, 'status' => $status, 'sale' => $attempt['sale'], 'data' => ['status' => $status] + $attempt['data']];
+        }
+
+        $this->status_unknown = false;
+        if (count($results) <= 1) {
+            // One attempt (or none): its own result
+            $only = $results[0] ?? ['status' => '', 'data' => []];
+            // A stored approval alone never pays the order
+            $this->status_unknown = in_array($only['status'], [self::STATUS_UNKNOWN, 'conflict'], true)
+                || ($only['status'] === 'approved' && !empty($only['cached']))
+                // A declined refund says nothing about the sale
+                || (empty($only['sale']) && in_array($only['status'], self::FINAL_DECLINED, true));
+
+            return $this->status_unknown ? ['status' => self::STATUS_UNKNOWN] : $only['data'];
+        }
+
+        $ids = implode(', ', array_filter(array_column($results, 'id'), function ($id) {
+            return $id !== '0';
+        }));
+        $covering = [];
+        $processing = null;
+        $left = [];
+        foreach ($results as $result) {
+            if ($result['sale'] && $result['status'] === 'approved' && $this->isPaidInFull($result['data'])) {
+                $covering[] = $result;
+            } elseif ($result['sale'] && $result['status'] === 'processing') {
+                $processing = $processing ?? $result['data'];
+            } elseif (!$result['sale'] || !in_array($result['status'], self::FINAL_DECLINED, true)) {
+                $left[] = $result;
+            }
+        }
+
+        // Results that are not one of the clear cases are left to the merchant, a note per
+        // payment, operation and status (a card sale without an answer has its own note, an
+        // attempt not read now has none: it is decided by its own notification or a later check)
+        foreach ($left as $result) {
+            if ($result['id'] !== '0' && empty($result['transient'])) {
+                $operation = $result['sale'] ? 'sale' : strtolower(trim((string) ($result['data']['transaction-type'] ?? '')));
+                $key = 'PaynetEasy: the payment ' . $result['id'] . ' (' . $operation . ', ' . $result['status'] . ')';
+                $this->addStaffNote($key . ' is not applied to the order automatically: the order has several payments (' . $ids
+                    . '). Check them in the PaynetEasy account.', $key);
+            }
+        }
+
+        if (!empty($covering)) {
+            // The first approval read from the gateway now (attempts are read newest first). A stored
+            // approval alone never pays the order: it blocks a new sale, the result stays unknown
+            $fresh = array_filter($covering, function ($result) {
+                return empty($result['cached']);
+            });
+            // Several approvals read now: one of them is an extra payment. An approval read now next to
+            // a stored one not asked now: possibly a second payment, to be checked
+            if (count($fresh) > 1) {
+                $this->addStaffNote('PaynetEasy: the order has more than one approved payment ('
+                    . implode(', ', array_column($fresh, 'id')) . '). Check them in the PaynetEasy account and refund the extra payment.');
+            } elseif (!empty($fresh) && count($covering) > 1) {
+                $this->addStaffNote('PaynetEasy: possible duplicate payment of the order, re-check the payments '
+                    . implode(', ', array_column($covering, 'id')) . ' in the PaynetEasy account.');
+            }
+            if (!empty($fresh)) {
+                return end($fresh)['data'];
+            }
+            $this->status_unknown = true;
+            return ['status' => self::STATUS_UNKNOWN];
+        }
+        if (!empty($left)) {
             $this->status_unknown = true;
             return ['status' => self::STATUS_UNKNOWN];
         }
 
-        $this->status_unknown = false;
-        return $processing ?? $latest ?? $response;
+        // A sale still in progress, otherwise every attempt is a declined sale: the latest
+        return $processing ?? $results[0]['data'];
     }
 
     /**
-     * Takes the gateway id from a signed gateway notification for a card sale
-     * whose answer was lost, after a status request confirms the id belongs to
-     * this order.
+     * Takes the attempt a signed gateway notification names (its orderid). A known attempt is
+     * not asked here (the check under the lock asks it). An unknown id is asked once: a card sale
+     * whose answer was lost takes it after the status request confirms it belongs to this order.
+     *
+     * @return array 'id': the gateway id, 'status': status of the attempt ('' when not confirmed),
+     *               'data': the status answer, 'known': whether it is an attempt of the order
      */
-    private function adoptCallbackAttempt(): void
+    private function adoptCallbackAttempt(): array
     {
+        $result = ['id' => '', 'status' => '', 'data' => [], 'known' => false];
         $field = function (string $name): string {
             return isset($_REQUEST[$name]) && is_scalar($_REQUEST[$name]) ? trim((string) $_REQUEST[$name]) : '';
         };
         $paynet_order_id = $field('orderid');
-        $key = (string) ($this->processor_params['control_key'] ?? '');
         if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) || !$this->isSignedCallback()) {
-            return;
+            return $result;
         }
+        $this->notified_id = $paynet_order_id;
+        $this->notified_status = $field('status');
+        if ($field('status') === 'approved') {
+            $this->approval_notified_id = $paynet_order_id;
+        }
+        // The status requests of this notification share one deadline
+        $this->deadline = microtime(true) + self::STATUS_CHECK_SECONDS;
 
         $this->ensurePaymentsTable();
-        $marker = db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', $this->order_id);
-        $known = db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1', $this->order_id, $paynet_order_id);
-        if (!$marker || $known) {
-            return;
+        // The mark of a card sale without an answer, taken first: a mark written later belongs to
+        // a newer sale and never takes this id
+        $marker_row = db_get_row('SELECT id' . (self::$hasCreated ? ', created' : '') . ' FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', $this->order_id);
+        $marker = (int) ($marker_row['id'] ?? 0);
+        // A known attempt is asked only by the check under the lock. A signed approval of an attempt
+        // without a stored approval or refund (none, or a decline) makes it pending ('conflict'):
+        // every check asks the gateway again, a decline is not taken, no new sale starts, until
+        // the gateway confirms an approval or a refund
+        if (db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1', $this->order_id, $paynet_order_id)) {
+            if ($field('status') === 'approved') {
+                db_query(
+                    "UPDATE ?:payneteasy_payments SET final_status = 'conflict' WHERE merchant_order_id = ?i AND paynet_order_id = ?s AND IFNULL(final_status, '') IN (?a)",
+                    $this->order_id, $paynet_order_id, array_merge([''], self::FINAL_DECLINED)
+                );
+            }
+            return ['id' => $paynet_order_id, 'status' => '', 'data' => [], 'known' => true];
         }
 
+        $remaining = $this->deadline - microtime(true);
+        if ($remaining < 1) {
+            return ['id' => $paynet_order_id, 'status' => '', 'data' => [], 'known' => false];
+        }
+        $attempt = $this->readAttemptStatus($paynet_order_id, $remaining);
+        if (!$attempt['confirmed']) {
+            // Not confirmed (an error answer, another order or id): a mark stays and the
+            // notification is answered so that the gateway repeats it
+            $this->logger->error(__FUNCTION__ . ' > the id of the notification was not confirmed by the status request: ', [
+                'order_id' => $this->order_id,
+                'paynet_order_id' => $paynet_order_id,
+                'type' => trim((string) ($attempt['data']['type'] ?? '')),
+                'status' => trim((string) ($attempt['data']['status'] ?? ''))
+            ]);
+            return ['id' => $paynet_order_id, 'status' => '', 'data' => $attempt['data'], 'known' => false];
+        }
+
+        // Only that mark, only while it is still without an id, and only while no attempt of
+        // the order has this id (it may have been stored meanwhile)
+        $known = (bool) db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1', $this->order_id, $paynet_order_id);
+        // A sale made before the mark is not the sale of the mark (an older callback): the
+        // sale time from the gateway must not be earlier than the mark time, less a margin.
+        // A mark of an earlier version has no real time (below 10^9) and is taken as before.
+        $mark_time = (int) ($marker_row['created'] ?? 0);
+        if ($marker > 0 && !$known && $mark_time >= 1000000000) {
+            $sale_time = strtotime(trim((string) ($attempt['data']['transaction-date'] ?? '')));
+            if (!$sale_time || $sale_time < $mark_time - 120) {
+                $this->logger->error(__FUNCTION__ . ' > the sale of the notification is not the sale of the mark (time), not attached: ', [
+                    'order_id' => $this->order_id,
+                    'paynet_order_id' => $paynet_order_id
+                ]);
+                $marker = 0;
+            }
+        }
+        if ($marker > 0 && !$known) {
+            // With a signed approval the attempt is pending at once, in the same write
+            db_query(
+                'UPDATE ?:payneteasy_payments SET ?u WHERE id = ?i AND paynet_order_id = 0',
+                ['paynet_order_id' => $paynet_order_id] + ($field('status') === 'approved' ? ['final_status' => 'conflict'] : []),
+                $marker
+            );
+        }
+        // Read again in any case: a card sale of the order still running may have stored
+        // the id meanwhile
+        $known = (bool) db_get_field('SELECT id FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1', $this->order_id, $paynet_order_id);
+
+        return ['id' => $paynet_order_id, 'status' => $attempt['status'], 'data' => $attempt['data'], 'known' => $known];
+    }
+
+
+    /**
+     * The stored result of an attempt as a status answer (amount and currency of a stored approval).
+     *
+     * @param array  $row      Row of the attempt
+     * @param string $order_id
+     *
+     * @return array
+     */
+    private function storedApproval(array $row, string $order_id): array
+    {
+        $final_status = trim((string) ($row['final_status'] ?? ''));
+        $stored_amount = explode(' ', trim((string) ($row['final_amount'] ?? '')) . ' ');
+
+        return [
+            'type' => 'status-response',
+            'status' => $final_status,
+            'transaction-type' => $final_status === 'refunded' ? 'reversal' : 'sale',
+            'paynet-order-id' => (string) $row['paynet_order_id'],
+            'merchant-order-id' => $order_id,
+            'amount' => $stored_amount[0],
+            'currency' => $stored_amount[1],
+        ];
+    }
+
+
+    /**
+     * Stores a confirmed final result of an attempt, so that a later check does not depend on
+     * asking the gateway again: a declined sale, a refund, an approved sale with its amount and
+     * currency. A decline that contradicts a notified approval is not stored.
+     * Checks also run outside the order lock: a write never replaces a newer state it must not
+     * (a decline never replaces a pending signed approval, an approval never replaces a refund).
+     *
+     * @param string $paynet_order_id Gateway id of the attempt
+     * @param array  $attempt         Its answer, from readAttemptStatus()
+     *
+     * @return bool|null True when it was stored, false when the stored state did not allow it,
+     *                   null when there is nothing to store
+     */
+    private function storeFinalResult(string $paynet_order_id, array $attempt): ?bool
+    {
+        $status = $attempt['status'];
+        $data = $attempt['data'];
+        if (!$attempt['confirmed'] || trim((string) ($data['type'] ?? '')) !== 'status-response') {
+            return null;
+        }
+        $values = ['final_status' => $status];
+        // The stored states this result may replace
+        $replaces = array_merge(['', 'approved', 'conflict'], self::FINAL_DECLINED);
+        if ($attempt['sale'] && in_array($status, self::FINAL_DECLINED, true)) {
+            if ($paynet_order_id === $this->approval_notified_id) {
+                return null;
+            }
+            $replaces = array_merge([''], self::FINAL_DECLINED);
+            // The reason of a refusal is for the merchant: the log keeps it, the customer gets a fixed text
+            if (trim((string) ($data['error-message'] ?? '')) !== '') {
+                $this->logger->error(__FUNCTION__ . ' > payment refused by the gateway: ', [
+                    'order_id' => $this->order_id,
+                    'paynet_order_id' => $paynet_order_id,
+                    'status' => $status,
+                    'reason' => trim((string) $data['error-message'])
+                ]);
+            }
+        } elseif ($attempt['sale'] && $status === 'approved' && self::$hasChecked) {
+            $values['final_amount'] = trim((string) ($data['amount'] ?? '')) . ' ' . strtoupper(trim((string) ($data['currency'] ?? '')));
+        } elseif ($status === 'refunded') {
+            $replaces[] = 'refunded';
+        } else {
+            return null;
+        }
+        db_query(
+            'UPDATE ?:payneteasy_payments SET ?u WHERE merchant_order_id = ?i AND paynet_order_id = ?s AND IFNULL(final_status, \'\') IN (?a)',
+            $values, $this->order_id, $paynet_order_id, $replaces
+        );
+
+        // Read back: the write may have lost against another request
+        return trim((string) db_get_field(
+            'SELECT final_status FROM ?:payneteasy_payments WHERE merchant_order_id = ?i AND paynet_order_id = ?s LIMIT 1',
+            $this->order_id, $paynet_order_id
+        )) === $status;
+    }
+
+
+    /**
+     * Asks the gateway for one attempt of the order.
+     *
+     * @param string $paynet_order_id Gateway id of the attempt
+     * @param float  $time_limit      Seconds the request may take at most (0: the usual timeouts)
+     *
+     * @return array 'confirmed': a status answer that names this order and attempt; 'status': its status
+     *               ('' when not confirmed, an approved refund as 'refunded'); 'sale': whether
+     *               the operation is a sale; 'data': the answer
+     */
+    private function readAttemptStatus(string $paynet_order_id, float $time_limit = 0.0): array
+    {
+        $key = (string) ($this->processor_params['control_key'] ?? '');
         $action_url = $this->processor_params['sandbox'] ? $this->processor_params['sandbox_url'] : $this->processor_params['live_url'];
         $data = [
             'login' => $this->processor_params['login'],
@@ -697,17 +1218,31 @@ class Payneteasy
             'orderid' => $paynet_order_id,
         ];
         $data['control'] = $this->signStatusRequest($data, $this->processor_params['login'], $key);
-        $status = $this->getPaynetApi()->status(
+        $answer = $this->getPaynetApi()->setTimeLimit($time_limit)->status(
             $data,
             $this->processor_params['payment_method'],
             $this->processor_params['sandbox'],
             $action_url,
             $this->processor_params['endpoint_id']
         );
-        if (trim((string) ($status['merchant-order-id'] ?? '')) === (string) $this->order_id
-            && trim((string) ($status['paynet-order-id'] ?? '')) === $paynet_order_id) {
-            db_query('UPDATE ?:payneteasy_payments SET paynet_order_id = ?s WHERE id = ?i AND paynet_order_id = 0', $paynet_order_id, $marker);
+        $answer = is_array($answer) ? $answer : [];
+
+        // Only a status answer about this attempt of this order is a result (an error answer may
+        // name the ids too)
+        $confirmed = trim((string) ($answer['type'] ?? '')) === 'status-response'
+            && trim((string) ($answer['merchant-order-id'] ?? '')) === (string) $this->order_id
+            && trim((string) ($answer['paynet-order-id'] ?? '')) === $paynet_order_id;
+        $status = $confirmed ? trim((string) ($answer['status'] ?? '')) : '';
+        $is_sale = in_array(strtolower(trim((string) ($answer['transaction-type'] ?? ''))), ['', 'sale'], true);
+        // An approved refund (reversal) of the sale is not a payment
+        if ($status === 'approved' && !$is_sale) {
+            $status = 'refunded';
         }
+        if ($confirmed) {
+            $answer['status'] = $status;
+        }
+
+        return ['confirmed' => $confirmed, 'status' => $status, 'sale' => $is_sale, 'data' => $answer];
     }
 
     /**
@@ -758,7 +1293,15 @@ class Payneteasy
      */
     private function unknownResultText(): string
     {
-        return $this->text('payneteasy_payment_unknown', 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.');
+        return $this->text('payneteasy_payment_unknown', self::TEXT_UNKNOWN);
+    }
+
+    /**
+     * Text for the customer of a payment that is still in progress
+     */
+    private function processingText(): string
+    {
+        return $this->text('payneteasy_payment_processing', 'The payment is being processed. Please do not pay the order again: its status will be updated when the payment is completed.');
     }
 
     /**
@@ -775,7 +1318,7 @@ class Payneteasy
      */
     private function notStartedText(): string
     {
-        return $this->text('payneteasy_not_started', 'The payment could not be started. Please try again later or choose another payment method.');
+        return $this->text('payneteasy_not_started', self::TEXT_NOT_STARTED);
     }
 
 
@@ -814,14 +1357,19 @@ class Payneteasy
                 return;
             }
             if ($prior === 'approved') {
+                $this->priorSale = true;
                 $this->changePaymentStatusLocked();
-                fn_order_placement_routines('route', $this->order_id, false);
+                $this->routeByOrder();
                 return;
             }
-            if ($prior === self::STATUS_UNKNOWN) {
-                // An earlier card sale of this order has no known result: no new sale now
+            if ($prior === self::STATUS_UNKNOWN || $prior === 'refunded') {
+                // An earlier sale of this order has no known result, or was refunded: no new sale now
                 $this->unpleasantEnding($this->unknownResultText());
                 return;
+            }
+            // The earlier attempts are checked: none may be paid (a processing one still may)
+            if ($prior !== 'processing') {
+                $this->noPriorSale = true;
             }
         }
 
@@ -863,44 +1411,74 @@ class Payneteasy
                 }
             }
 
-            if ($status === 'processing') {
-                if ($this->processor_params['payment_method'] == 'form') {
-                    fn_create_payment_form($pay_url_response['redirect-url'], [], 'Payneteasy', true, 'GET');
-                } elseif (!empty($payment_status_data['html'])) {
+            if ($this->processor_params['payment_method'] == 'form'
+                && !in_array($status, ['approved', 'declined', 'filtered', 'error'], true)) {
+                // An ordinary pending form (the new attempt processing, no approval, refund or pending
+                // signed approval of the order, also when an earlier attempt is not known now): the
+                // customer goes to it. Otherwise, or without its address, the fixed text
+                $redirect_url = trim((string) ($pay_url_response['redirect-url'] ?? ''));
+                $new_id = trim((string) ($pay_url_response['paynet-order-id'] ?? ''));
+                if ($redirect_url !== '' && ($this->attempt_statuses[$new_id] ?? '') === 'processing'
+                    && !array_intersect($this->attempt_statuses, ['approved', 'refunded', 'conflict'])) {
+                    fn_create_payment_form($redirect_url, [], 'Payneteasy', true, 'GET');
+                } else {
+                    $this->unpleasantEnding($this->unknownResultText());
+                }
+            } elseif ($status === 'processing') {
+                if (!empty($payment_status_data['html'])) {
                     // 3-D Secure page from the gateway
                     echo $payment_status_data['html'];
                 } else {
                     // Still in progress: the order becomes visible to the merchant as open,
                     // the callback sets the final status.
                     $this->changePaymentStatusLocked();
-                    fn_order_placement_routines('route', $this->order_id, false);
+                    $this->routeByOrder();
                 }
             } elseif (in_array($status, ['approved', 'declined', 'filtered', 'error'], true)) {
                 // Same rules as for the callback: configured statuses, amount check.
                 $this->changePaymentStatusLocked();
-                $current_order_status = $this->getCurrentOrderStatus();
-                if ($current_order_status === $this->processor_params['statuses']['failed']) {
-                    $this->unpleasantEnding($this->declinedText());
-                } else {
-                    fn_order_placement_routines('route', $this->order_id, false);
-                }
+                $this->routeByOrder();
             } elseif ($this->processor_params['payment_method'] == 'direct') {
                 // No usable status after the sale: the result is not known yet
                 throw new PaynetException('The status of the card sale is not usable', ['unknown_result' => true]);
             }
 
         } catch (\Throwable $e) {
-            // A card sale with a stored gateway id may be paid: a failed check of its
-            // status does not fail the order, the result is not known yet
-            if ($this->processor_params['payment_method'] == 'direct' && ($this->markerId > 0 || $this->attemptStored)
+            // A card sale or a hosted form with a stored gateway id may be paid: a failed check of
+            // its status (or of a note) does not fail the order, the result is not known yet
+            if (($this->markerId > 0 || $this->attemptStored)
                 && empty((method_exists($e, 'getContext') ? $e->getContext() : [])['unknown_result'])) {
-                $this->logger->error(__FUNCTION__ . ' > ' . get_class($e) . ' after the card sale was sent: ' . $e->getMessage(), [
+                $this->logger->error(__FUNCTION__ . ' > ' . get_class($e) . ' after the payment was created: ' . $e->getMessage(), [
                     'order_id' => $this->order_id
                 ]);
                 $e = new PaynetException($e->getMessage(), ['unknown_result' => true], 0, $e);
             }
             $this->executeErrorScenario($e);
         }
+    }
+
+
+    /**
+     * The customer after a sale whose status was applied under the order lock: the placement
+     * routines only for a paid order; a decline (the order failed) with the decline text; otherwise
+     * the order page with the processing or the unknown text (the placement routines would show an
+     * order that is not paid as a checkout error and offer to pay again).
+     *
+     * @return void
+     */
+    private function routeByOrder(): void
+    {
+        if ($this->isOrderPaid()) {
+            fn_order_placement_routines('route', $this->order_id, false);
+            return;
+        }
+        if (in_array($this->checked_status, self::FINAL_DECLINED, true)
+            && $this->getCurrentOrderStatus() === (string) ($this->processor_params['statuses']['failed'] ?? '')) {
+            $this->unpleasantEnding($this->declinedText());
+            return;
+        }
+        fn_set_notification('W', __('warning'), $this->checked_status === 'processing' ? $this->processingText() : $this->unknownResultText());
+        fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
     }
 
 
@@ -941,7 +1519,8 @@ class Payneteasy
         // A repeated or parallel submit of the form must not start a second sale
         $lock_name = $this->getOrderLockName() . '_card';
         if ((int) db_get_field('SELECT GET_LOCK(?s, ?i)', $lock_name, 30) !== 1) {
-            fn_order_placement_routines('route', $this->order_id, false);
+            // The parallel submit is still sending its sale
+            $this->routeAfterParallelSubmit(true);
             return;
         }
 
@@ -949,7 +1528,7 @@ class Payneteasy
             // A parallel submit of the same form may have started a sale while this
             // request waited for the lock: then the form is no longer valid.
             if (!$this->isCardFormTokenValid((string) ($_POST['payneteasy_card'] ?? ''))) {
-                fn_order_placement_routines('route', $this->order_id, false);
+                $this->routeAfterParallelSubmit();
                 return;
             }
 
@@ -959,7 +1538,8 @@ class Payneteasy
             // The earlier attempts must be checked before a new sale: if the gateway
             // cannot be asked now, no sale is sent and the customer may try later
             try {
-                $status = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
+                $payment_status_data = $this->getPaymentStatusData($this->order_id);
+                $status = trim((string) ($payment_status_data['status'] ?? ''));
             } catch (\Throwable $e) {
                 $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked, no sale sent: ' . $e->getMessage(), [
                     'order_id' => $this->order_id
@@ -968,14 +1548,18 @@ class Payneteasy
                 return;
             }
             if (in_array($status, ['approved', 'processing'], true)) {
-                fn_order_placement_routines('route', $this->order_id, false);
+                // An earlier sale of the order (also one just found by the lookup)
+                $this->finishWithPriorSale($payment_status_data);
                 return;
             }
-            if ($status === self::STATUS_UNKNOWN) {
+            // An earlier sale with no known result, or a refunded one: no new sale
+            if ($status === self::STATUS_UNKNOWN || $status === 'refunded') {
                 $this->unpleasantEnding($this->unknownResultText());
                 return;
             }
 
+            // The earlier attempts are checked: none may be paid
+            $this->noPriorSale = true;
             $this->card = $card;
             unset($card);
             $this->sendForPayment();
@@ -983,6 +1567,95 @@ class Payneteasy
             $this->card = null;
             db_get_field('SELECT RELEASE_LOCK(?s)', $lock_name);
         }
+    }
+
+
+    /**
+     * After a parallel submit of the card form, whose sale may not have a result yet: a paid
+     * order gets the placement routines, otherwise the sale is shown as an earlier sale.
+     * While the parallel submit still holds the card lock its sale may be charging and may not
+     * be stored yet: only a paid order or that sale in progress decides, never a decline of an
+     * earlier attempt; anything else gets the order page with the unknown text.
+     *
+     * @param bool $lock_timeout True when the card lock was not obtained in time
+     *
+     * @return void
+     */
+    private function routeAfterParallelSubmit(bool $lock_timeout = false): void
+    {
+        $this->priorSale = true;
+        if ($this->isOrderPaid()) {
+            fn_order_placement_routines('route', $this->order_id, false);
+            return;
+        }
+        try {
+            $payment_status_data = $this->getPaymentStatusData($this->order_id);
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked: ' . $e->getMessage(), [
+                'order_id' => $this->order_id
+            ]);
+            fn_set_notification('W', __('warning'), $this->unknownResultText());
+            fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+            return;
+        }
+        $status = trim((string) ($payment_status_data['status'] ?? ''));
+        if (!$lock_timeout || in_array($status, ['approved', 'processing'], true)) {
+            $this->finishWithPriorSale($payment_status_data, $lock_timeout);
+            return;
+        }
+        // No cart clearing, no invitation to pay again
+        fn_set_notification('W', __('warning'), $this->unknownResultText());
+        fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+    }
+
+
+    /**
+     * Shows the customer an earlier sale of the order instead of starting a new one.
+     * - Processing with a 3-D Secure page: the page again.
+     * - Otherwise its status is applied under the order lock, as after a new sale, and the
+     *   result of that check decides: paid: the placement routines; declined: the decline
+     *   (the customer may pay again); refunded: the refund; processing: the order page with
+     *   the processing text; anything else (unknown, the order busy, an amount that does not
+     *   match): the order page with the unknown text. The placement routines are not used for
+     *   an order that is not paid: they show it as a checkout error and offer to pay again.
+     *
+     * @param array $payment_status_data Status of the attempts of the order, read before
+     * @param bool  $uncertain           True while a parallel submit may still be charging: a
+     *                                   decline or refund is not shown, the unknown text is
+     *
+     * @return void
+     */
+    private function finishWithPriorSale(array $payment_status_data, bool $uncertain = false): void
+    {
+        $this->priorSale = true;
+        if (trim((string) ($payment_status_data['status'] ?? '')) === 'processing' && !empty($payment_status_data['html'])) {
+            // 3-D Secure page of that sale from the gateway
+            echo $payment_status_data['html'];
+            return;
+        }
+
+        $locked = $this->changePaymentStatusLocked();
+        $status = $locked ? $this->checked_status : '';
+        if ($status === 'processing' && !empty($this->checked_data['html'])) {
+            // 3-D Secure page of the sale, from the check under the lock
+            echo $this->checked_data['html'];
+            return;
+        }
+        if ($this->isOrderPaid()) {
+            fn_order_placement_routines('route', $this->order_id, false);
+            return;
+        }
+        if (!$uncertain && in_array($status, self::FINAL_DECLINED, true)) {
+            $this->unpleasantEnding($this->declinedText());
+            return;
+        }
+        if (!$uncertain && $status === 'refunded') {
+            $this->unpleasantEnding($this->text('payneteasy_payment_refunded', 'Payment refunded'));
+            return;
+        }
+        // The cart is kept
+        fn_set_notification('W', __('warning'), $status === 'processing' ? $this->processingText() : $this->unknownResultText());
+        fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
     }
 
 
@@ -1318,9 +1991,9 @@ class Payneteasy
             $this->order_id ?: ''
         ), $context);
 
-        // The result of the card sale is not known: the order is not failed, the
-        // customer is asked not to pay again
-        if (!empty($context['unknown_result']) && $this->mode === 'card') {
+        // The result of the payment is not known: the order is not failed, the customer is asked
+        // not to pay again (card page, or the hosted form at checkout)
+        if (!empty($context['unknown_result']) && (!defined('PAYMENT_NOTIFICATION') || $this->mode === 'card')) {
             $this->unpleasantEnding($this->unknownResultText());
             return;
         }
@@ -1358,8 +2031,7 @@ class Payneteasy
         elseif ($this->mode === 'webhook') {
             // The payment could not be checked (gateway or network error): the
             // gateway is asked to send the notification again
-            http_response_code(503);
-            die('error');
+            $this->answerRetry('error');
         }
     }
 
@@ -1408,9 +2080,9 @@ class Payneteasy
      *
      * @param array $pp_response Order data for the update
      *
-     * @return void
+     * @return bool True when the order has the status now
      */
-    private function setOrUpdateOrderStatus(array $pp_response): void
+    private function setOrUpdateOrderStatus(array $pp_response): bool
     {
         $current_order_status = $this->getCurrentOrderStatus();
         $this->logger->debug(
@@ -1427,8 +2099,26 @@ class Payneteasy
                 $pp_response['order_status'],
                 $current_order_status
             );
+        }
+
+        // The shop may refuse the change, or move a paid order further at once. The payment data
+        // keep the status this plugin applied: it is written only when the order took it, so
+        // that a refused change is tried again
+        $new_order_status = $this->getCurrentOrderStatus();
+        if ($new_order_status !== $pp_response['order_status']
+            && !($this->isSettledStatus($pp_response['order_status']) && $this->isSettledStatus($new_order_status))) {
+            $this->logger->error(__FUNCTION__ . ' > the order status was not changed: ', [
+                'order_id' => $this->order_id,
+                'order_status' => $new_order_status,
+                'target' => $pp_response['order_status']
+            ]);
+            return false;
+        }
+        if (!empty($current_order_status)) {
             fn_update_order_payment_info($this->order_id, $pp_response);
         }
+
+        return true;
     }
 
 
@@ -1574,6 +2264,23 @@ class Payneteasy
         } catch (\Throwable $e) {
             self::$hasCreated = false;
             $this->logger->error(__FUNCTION__ . ' > the column of the mark time was not added (' . get_class($e) . ')');
+        }
+
+        // The time of the last status request of an attempt: a check of the order asks the
+        // attempts asked longest ago first. Without the column they are asked newest first.
+        try {
+            if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'checked'")) {
+                db_query('ALTER TABLE ?:payneteasy_payments ADD checked int unsigned NOT NULL DEFAULT 0');
+            }
+            // Amount and currency of a stored approval
+            if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'final_amount'")) {
+                db_query('ALTER TABLE ?:payneteasy_payments ADD final_amount varchar(32) NOT NULL DEFAULT \'\'');
+            }
+            self::$hasChecked = db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'checked'")
+                && db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'final_amount'");
+        } catch (\Throwable $e) {
+            self::$hasChecked = false;
+            $this->logger->error(__FUNCTION__ . ' > the column of the check time was not added (' . get_class($e) . ')');
         }
     }
 
@@ -1777,19 +2484,20 @@ class Payneteasy
 
 
     /**
-     * A note in the staff notes of the order (not shown to the customer), once per text
+     * A note in the staff notes of the order (not shown to the customer), once per text, or
+     * once per key when one is given (the start of the text). A note that exists already counts
+     * as saved; a failure is thrown, so that a notification whose note was not saved is repeated.
      */
-    private function addStaffNote(string $text): void
+    private function addStaffNote(string $text, string $key = ''): void
     {
-        try {
-            db_query(
-                "UPDATE ?:orders SET details = CONCAT(IFNULL(details, ''), IF(IFNULL(details, '') = '', '', '\n'), ?s) WHERE order_id = ?i AND LOCATE(?s, IFNULL(details, '')) = 0",
-                $text,
-                $this->order_id,
-                $text
-            );
-        } catch (\Throwable $e) {
-            $this->logger->error(__FUNCTION__ . ' > the note was not saved (' . get_class($e) . ')', ['order_id' => $this->order_id]);
+        $saved = db_query(
+            "UPDATE ?:orders SET details = CONCAT(IFNULL(details, ''), IF(IFNULL(details, '') = '', '', '\n'), ?s) WHERE order_id = ?i AND LOCATE(?s, IFNULL(details, '')) = 0",
+            $text,
+            $this->order_id,
+            $key !== '' ? $key : $text
+        );
+        if ($saved === false) {
+            throw new PaynetException('The note of the order was not saved');
         }
     }
 
@@ -1831,25 +2539,54 @@ try {
         $processor_data ?? [],
         $mode ?? ''
     );
-} catch (\Exception $e) {
+} catch (\Throwable $e) {
     // Unknown order, an order of another payment method, missing settings:
-    // the error is already logged. Do not answer a notification with a 500.
-    if (!defined('PAYMENT_NOTIFICATION')) {
-        throw $e;
+    // the error is already logged. No server error page: the customer gets a
+    // fixed text, a notification is answered 400.
+    if (!defined('PAYMENT_NOTIFICATION') || in_array(($mode ?? ''), ['return', 'card'], true)) {
+        // Literal texts first: translations need the database, which may be the cause.
+        // At checkout and on the card page the earlier attempts of the order could not be
+        // checked: a sale may exist.
+        if (!defined('PAYMENT_NOTIFICATION') || ($mode ?? '') === 'card') {
+            $payneteasy_name = 'payneteasy_payment_unknown';
+            $payneteasy_text = 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.';
+        } else {
+            $payneteasy_name = 'payneteasy_order_not_found';
+            $payneteasy_text = 'Order not found';
+        }
+        try {
+            $payneteasy_translated = (string) __($payneteasy_name);
+            if ($payneteasy_translated !== '' && $payneteasy_translated !== $payneteasy_name && $payneteasy_translated !== '_' . $payneteasy_name) {
+                $payneteasy_text = $payneteasy_translated;
+            }
+            fn_set_notification('E', __('error'), htmlspecialchars($payneteasy_text, ENT_QUOTES, 'UTF-8'));
+            fn_redirect(fn_url('', 'C', 'current'));
+        } catch (\Throwable $payneteasy_error) {
+            header('Content-Type: text/html; charset=utf-8');
+            echo htmlspecialchars($payneteasy_text, ENT_QUOTES, 'UTF-8');
+        }
+        exit;
     }
-    if (($mode ?? '') === 'return') {
-        fn_set_notification('E', __('error'), __('payneteasy_order_not_found'));
-        fn_redirect(fn_url('', 'C', 'current'));
+    // An identified invalid request (unknown order, an order of another payment method, no
+    // settings) is answered 400; any other failure asks the gateway to repeat the notification
+    if ($e instanceof PaynetException && !empty($e->getContext()['invalid_request'])) {
+        http_response_code(400);
+        die('error');
     }
-    http_response_code(400);
+    http_response_code(503);
+    header('Retry-After: 60');
     die('error');
 }
 
-if (defined('PAYMENT_NOTIFICATION')) {
-    // Handle payment response based on the provided mode.
-    $paynet->handleResponse();
-}
-else {
-    // Initiate a payment request using the provided order ID, order information, and processor data.
-    $paynet->sendForPayment();
+try {
+    if (defined('PAYMENT_NOTIFICATION')) {
+        // Handle payment response based on the provided mode.
+        $paynet->handleResponse();
+    }
+    else {
+        // Initiate a payment request using the provided order ID, order information, and processor data.
+        $paynet->sendForPayment();
+    }
+} catch (\Throwable $e) {
+    $paynet->failSafe($e);
 }
