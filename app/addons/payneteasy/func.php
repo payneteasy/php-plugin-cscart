@@ -62,7 +62,7 @@ function fn_payneteasy_install()
         db_query('UPDATE ?:payment_processors SET ?u WHERE processor_id = ?i', $processor_data, $processor_id);
     }
 
-    db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, final_status varchar(16) DEFAULT NULL, created int unsigned NOT NULL DEFAULT 0, INDEX merchant_order_id (merchant_order_id))');
+    db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, final_status varchar(16) DEFAULT NULL, created int unsigned NOT NULL DEFAULT 0, checked int unsigned NOT NULL DEFAULT 0, final_amount varchar(32) NOT NULL DEFAULT \'\', INDEX merchant_order_id (merchant_order_id))');
 }
 
 

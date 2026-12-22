@@ -198,3 +198,7 @@ msgstr "The payment was declined. Please try again or choose another payment met
 msgctxt "Languages::payneteasy_not_started"
 msgid "The payment could not be started. Please try again later or choose another payment method."
 msgstr "The payment could not be started. Please try again later or choose another payment method."
+
+msgctxt "Languages::payneteasy_payment_processing"
+msgid "The payment is being processed. Please do not pay the order again: its status will be updated when the payment is completed."
+msgstr "The payment is being processed. Please do not pay the order again: its status will be updated when the payment is completed."
