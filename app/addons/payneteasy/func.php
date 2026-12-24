@@ -63,6 +63,9 @@ function fn_payneteasy_install()
     }
 
     db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, final_status varchar(16) DEFAULT NULL, created int unsigned NOT NULL DEFAULT 0, checked int unsigned NOT NULL DEFAULT 0, final_amount varchar(32) NOT NULL DEFAULT \'\', INDEX merchant_order_id (merchant_order_id))');
+
+    // The time of the last status request per order (customer requests) and of each signed notification
+    db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_status_window (wkey varchar(64) NOT NULL PRIMARY KEY, asked bigint unsigned NOT NULL)');
 }
 
 
@@ -89,4 +92,7 @@ function fn_payneteasy_uninstall()
     db_query('DELETE FROM ?:payment_processors WHERE admin_template = ?s', $admin_tpl);
 
     db_query('DROP TABLE ?:payneteasy_payments');
+    db_query('DROP TABLE IF EXISTS ?:payneteasy_status_window');
+    // The table of the per-address limit of earlier versions (no longer used)
+    db_query('DROP TABLE IF EXISTS ?:payneteasy_request_limit');
 }

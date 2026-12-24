@@ -95,18 +95,31 @@ class Payneteasy
     // Final statuses a gateway notification can report
     private const NOTIFIED_FINAL = ['approved', 'declined', 'filtered', 'error'];
 
-    // Requests that may ask the gateway, per client address and window (seconds)
-    private const REQUEST_LIMIT = 60;
-    private const REQUEST_WINDOW = 600;
+    // Milliseconds: a customer request asks the gateway about an order at most once in this
+    // window, and the same signed notification is processed at most once in it
+    private const STATUS_WINDOW_MS = 3000;
+
+    // Kind of a result request, found before the order is read
+    public const REQUEST_GATEWAY = 'gateway';
+    public const REQUEST_OWNER = 'owner';
+    public const REQUEST_OTHER = 'other';
+
+    /** Kind of this result request (REQUEST_*), '' for the other entry points */
+    private string $requestClass = '';
+
+    /** Whether the request comes from the customer of the order (null: not checked yet) */
+    private ?bool $resultOwner = null;
 
 
     public function __construct(
         string $order_id,
         array $order_info,
         array $processor_data,
-        string $mode
+        string $mode,
+        string $request_class = ''
     ) {
         $this->mode = $mode ?: '';
+        $this->requestClass = $request_class;
 
         $this->setPaynetLogger();
 
@@ -280,28 +293,33 @@ class Payneteasy
             exit;
         }
 
-        // The gateway returns the customer with a cross-site POST, which carries
-        // no SameSite=Lax session cookie. Answering it would replace the
-        // customer's session with an empty one and send them to the login page.
-        // Re-issue the request as a same-site GET without a new session cookie.
-        if ($this->mode === 'return' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
-            header_remove('Set-Cookie');
-            header('Location: ' . fn_url(
-                'payment_notification.return?payment=payneteasy&merchant_order=' . (int) $this->order_id,
-                'C',
-                'current'
-            ), true, 303);
-            exit;
+        // Only the result addresses come here (the entry point answers the others), each
+        // classified before the order was read. The kind is checked again with the key of the
+        // payment method of this order: a request that does not pass gets the same answer as
+        // any other request of an outsider.
+        if (!in_array($this->mode, ['return', 'webhook'], true)
+            || (string) (int) $this->order_id !== (string) (int) self::requestOrderId()
+            || ($this->mode === 'webhook' && ($this->requestClass !== self::REQUEST_GATEWAY || !$this->isSignedCallback()))
+            || ($this->mode === 'return' && (!in_array($this->requestClass, [self::REQUEST_GATEWAY, self::REQUEST_OWNER], true)
+                || !$this->isResultOwner()))) {
+            self::answerOutsider($this->mode);
         }
 
         try {
-            // Anyone can open these addresses: a request that is not a signed
-            // gateway notification asks the gateway only within a limit per
-            // client address. Over the limit the order is shown as it is.
-            $may_ask = $this->isSignedCallback() || $this->mayAskGateway();
-            if (!$may_ask && $this->mode === 'webhook') {
-                http_response_code(429);
-                die('busy');
+            // A signed notification is not limited by the window of the order, but the same
+            // notification is processed at most once in the window: a repeat is asked to come later.
+            // A customer request asks the gateway at most once per window for the order: within
+            // it the order is shown as it is.
+            if ($this->mode === 'webhook') {
+                if (!$this->claimWindow('n:' . sha1(strtolower(self::requestField('control'))))) {
+                    $this->logger->debug(__FUNCTION__ . ' > the same notification was processed a moment ago, the gateway is asked to repeat it: ', [
+                        'order_id' => $this->order_id
+                    ]);
+                    $this->answerRetry('busy', 3);
+                }
+                $may_ask = true;
+            } else {
+                $may_ask = $this->claimWindow('o:' . (int) $this->order_id);
             }
 
             // A signed notification may bring the gateway id of a card sale whose
@@ -326,13 +344,23 @@ class Payneteasy
             }
 
             if ($this->mode === 'return') {
+                // Another customer request asked the gateway about the order a moment ago: the
+                // order as it is, without a request to the gateway. A paid order, and an order
+                // already in the failed (or refunded) status, as usual below; otherwise the order
+                // page with the processing text
                 $current_order_status = $this->getCurrentOrderStatus();
+                $final_now = in_array($current_order_status, [(string) ($this->processor_params['statuses']['failed'] ?? ''), 'E'], true);
+                if (!$may_ask && !$this->isOrderPaid() && !$final_now) {
+                    fn_set_notification('W', __('warning'), $this->processingText());
+                    fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+                    return;
+                }
 
                 // The gateway gave no usable result for an attempt of the order, or it was not
-                // asked now (request limit, the order busy): it may be paid. The order page, not a
+                // asked now (the order busy): it may be paid. The order page, not a
                 // decline or the placement routines (they offer to pay again)
-                if ((!$checked || $this->status_unknown) && !$this->isOrderPaid()) {
-                    if ($this->isOrderOfCurrentCustomer()) {
+                if ($may_ask && (!$checked || $this->status_unknown) && !$this->isOrderPaid()) {
+                    if ($this->isResultOwner()) {
                         fn_set_notification('W', __('warning'), $this->unknownResultText());
                     }
                     fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
@@ -390,11 +418,316 @@ class Payneteasy
      *
      * @return void
      */
-    private function answerRetry(string $body): void
+    private function answerRetry(string $body, int $seconds = 60): void
     {
         http_response_code(503);
-        header('Retry-After: 60');
+        header('Retry-After: ' . $seconds);
         die($body);
+    }
+
+
+    /**
+     * The answer to a result request of an outsider (no valid signature, no valid return token,
+     * not the customer of the order in the session): the same for any order number, given
+     * without reading the order. A notification gets 400, a browser goes to the home page
+     * with no message.
+     *
+     * @param string $mode
+     *
+     * @return void
+     */
+    public static function answerOutsider(string $mode): void
+    {
+        if ($mode === 'webhook') {
+            http_response_code(400);
+            die('error');
+        }
+        fn_redirect(fn_url('', 'C', 'current'));
+        exit;
+    }
+
+
+    /**
+     * Finds the kind of a result request before the order is read: a notification signed with
+     * the key of a PaynetEasy payment method; the customer of the order (a valid return token,
+     * a signed return, or the order allowed to the session); anyone else. The handler checks the
+     * kind again with the key of the payment method of the order.
+     *
+     * @param string $mode 'return' or 'webhook'
+     *
+     * @return string One of REQUEST_*
+     */
+    public static function classifyResultRequest(string $mode): string
+    {
+        $order_id = self::requestOrderId();
+        if ($order_id === '') {
+            return self::REQUEST_OTHER;
+        }
+
+        $keys = self::controlKeys();
+        foreach ($keys as $key) {
+            if (self::isSignedFor($order_id, $key)) {
+                return self::REQUEST_GATEWAY;
+            }
+        }
+        if ($mode !== 'return') {
+            return self::REQUEST_OTHER;
+        }
+
+        $token = self::requestField('rt');
+        foreach ($keys as $key) {
+            if (self::isReturnTokenValid($order_id, $token, $key)) {
+                return self::REQUEST_OWNER;
+            }
+        }
+
+        // Orders started before the return token: the customer of the order in the session
+        $auth = Tygh::$app['session']['auth'] ?? [];
+        if (is_array($auth) && !empty($auth) && fn_is_order_allowed((int) $order_id, $auth)) {
+            return self::REQUEST_OWNER;
+        }
+
+        return self::REQUEST_OTHER;
+    }
+
+
+    /**
+     * The gateway returns the customer with a cross-site POST, which carries no SameSite=Lax
+     * session cookie. Answering it would replace the customer's session with an empty one and
+     * send them to the login page. The request is re-issued as a same-site GET without a new
+     * session cookie, before the order is read: the answer is the same for any order number.
+     * A valid return token is kept; a return signed by the gateway gets one.
+     *
+     * @return void
+     */
+    public static function redirectReturnPost(): void
+    {
+        $target = 'payment_notification.return?payment=payneteasy';
+        $order_id = self::requestOrderId();
+        if ($order_id !== '') {
+            $target .= '&merchant_order=' . (int) $order_id;
+            $token = '';
+            $sent = self::requestField('rt');
+            foreach (self::controlKeys() as $key) {
+                if (self::isReturnTokenValid($order_id, $sent, $key)) {
+                    $token = $sent;
+                    break;
+                }
+                if (self::isSignedFor($order_id, $key)) {
+                    $token = self::returnToken($order_id, $key);
+                    break;
+                }
+            }
+            if ($token !== '') {
+                $target .= '&rt=' . $token;
+            }
+        }
+
+        header_remove('Set-Cookie');
+        header('Location: ' . fn_url($target, 'C', 'current'), true, 303);
+        exit;
+    }
+
+
+    /**
+     * The order number a result request names (merchant_order or client_orderid), '' when it is
+     * missing or not a number.
+     *
+     * @return string
+     */
+    private static function requestOrderId(): string
+    {
+        $value = $_REQUEST['merchant_order'] ?? $_REQUEST['client_orderid'] ?? '';
+        if (!is_scalar($value)) {
+            return '';
+        }
+        $value = (string) $value;
+
+        return ctype_digit($value) && strlen($value) <= 10 ? $value : '';
+    }
+
+
+    /**
+     * A scalar field of the request, trimmed ('' when missing).
+     *
+     * @param string $name
+     *
+     * @return string
+     */
+    private static function requestField(string $name): string
+    {
+        return isset($_REQUEST[$name]) && is_scalar($_REQUEST[$name]) ? trim((string) $_REQUEST[$name]) : '';
+    }
+
+
+    /**
+     * Control keys of the PaynetEasy payment methods of the shop (the settings, not the order).
+     *
+     * @return string[]
+     */
+    private static function controlKeys(): array
+    {
+        $keys = [];
+        $rows = db_get_fields(
+            'SELECT m.processor_params FROM ?:payments AS m'
+            . ' INNER JOIN ?:payment_processors AS p ON p.processor_id = m.processor_id'
+            . ' WHERE p.processor_script = ?s',
+            'payneteasy.php'
+        );
+        foreach ($rows ?: [] as $raw) {
+            $params = $raw ? @unserialize((string) $raw, ['allowed_classes' => false]) : [];
+            $key = is_array($params) ? (string) ($params['control_key'] ?? '') : '';
+            if ($key !== '') {
+                $keys[$key] = true;
+            }
+        }
+
+        return array_map('strval', array_keys($keys));
+    }
+
+
+    /**
+     * TRUE for a gateway request about the order signed with the key:
+     * sha1(status + orderid + client_orderid + key).
+     *
+     * @param string $order_id
+     * @param string $key
+     *
+     * @return bool
+     */
+    private static function isSignedFor(string $order_id, string $key): bool
+    {
+        $status = self::requestField('status');
+        $paynet_order_id = self::requestField('orderid');
+        $client_order_id = self::requestField('client_orderid');
+
+        return $key !== '' && $status !== '' && $paynet_order_id !== ''
+            && $client_order_id === $order_id
+            && hash_equals(sha1($status . $paynet_order_id . $client_order_id . $key), strtolower(self::requestField('control')));
+    }
+
+
+    /**
+     * Return token of the order: the first 32 hex digits of HMAC-SHA256("return:" + order number)
+     * with the control key. Nothing is stored; a new control key makes old tokens invalid.
+     *
+     * @param string $order_id
+     * @param string $key
+     *
+     * @return string
+     */
+    private static function returnToken(string $order_id, string $key): string
+    {
+        return substr(hash_hmac('sha256', 'return:' . (int) $order_id, $key), 0, 32);
+    }
+
+
+    /**
+     * @param string $order_id
+     * @param string $token
+     * @param string $key
+     *
+     * @return bool
+     */
+    private static function isReturnTokenValid(string $order_id, string $token, string $key): bool
+    {
+        return $key !== '' && preg_match('/^[0-9a-f]{32}$/', $token) === 1
+            && hash_equals(self::returnToken($order_id, $key), $token);
+    }
+
+
+    /**
+     * Whether this return request comes from the customer of the order: a valid return token
+     * for the key of its payment method, a return signed by the gateway, or the order allowed to
+     * the session.
+     *
+     * @return bool
+     */
+    private function isResultOwner(): bool
+    {
+        if ($this->resultOwner === null) {
+            $this->resultOwner = self::isReturnTokenValid($this->order_id, self::requestField('rt'), (string) ($this->processor_params['control_key'] ?? ''))
+                || $this->isSignedCallback()
+                || $this->isOrderOfCurrentCustomer();
+        }
+
+        return $this->resultOwner;
+    }
+
+
+    /**
+     * Takes the window of a key (an order for customer requests, a notification): FALSE when the
+     * key was taken less than STATUS_WINDOW_MS ago, or when the window cannot be read in time.
+     * When the table cannot be used the request is not limited.
+     *
+     * @param string $key
+     *
+     * @return bool
+     */
+    private function claimWindow(string $key): bool
+    {
+        // Per request: false once the table could not be used (the request is not limited)
+        static $usable = true;
+        if (!$usable) {
+            return true;
+        }
+
+        // The read and the write of the window are made under a lock of the key
+        $shop = Registry::get('config.db_name') . '|' . Registry::get('config.table_prefix');
+        $lock_name = 'payneteasy_' . substr(sha1($shop), 0, 16) . '_w' . substr(sha1($key), 0, 24);
+        if ((int) db_get_field('SELECT GET_LOCK(?s, ?i)', $lock_name, 2) !== 1) {
+            return false;
+        }
+
+        try {
+            $now = (int) floor(microtime(true) * 1000);
+            try {
+                $last = (int) db_get_field('SELECT asked FROM ?:payneteasy_status_window WHERE wkey = ?s', $key);
+            } catch (\Throwable $e) {
+                // The table is created only when it is missing (installs of earlier versions)
+                if (!$this->createWindowTable()) {
+                    throw $e;
+                }
+                $last = (int) db_get_field('SELECT asked FROM ?:payneteasy_status_window WHERE wkey = ?s', $key);
+            }
+            if ($last > 0 && $now - $last < self::STATUS_WINDOW_MS && $now >= $last) {
+                return false;
+            }
+            db_query('REPLACE INTO ?:payneteasy_status_window (wkey, asked) VALUES (?s, ?i)', $key, $now);
+            // Old windows are removed now and then
+            if (mt_rand(1, 100) === 1) {
+                db_query('DELETE FROM ?:payneteasy_status_window WHERE asked < ?i', $now - 3600000);
+            }
+        } catch (\Throwable $e) {
+            $usable = false;
+            $this->logger->error(__FUNCTION__ . ' > the window table is not available, the request is not limited (' . get_class($e) . ')');
+        } finally {
+            db_get_field('SELECT RELEASE_LOCK(?s)', $lock_name);
+        }
+
+        return true;
+    }
+
+
+    /**
+     * Creates the window table when it is missing.
+     *
+     * @return bool True when the table was missing and is created now
+     */
+    private function createWindowTable(): bool
+    {
+        try {
+            $table = Registry::get('config.table_prefix') . 'payneteasy_status_window';
+            if (db_get_field('SHOW TABLES LIKE ?s', $table)) {
+                return false;
+            }
+            db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_status_window ('
+                . 'wkey varchar(64) NOT NULL PRIMARY KEY, asked bigint unsigned NOT NULL)');
+
+            return (bool) db_get_field('SHOW TABLES LIKE ?s', $table);
+        } catch (\Throwable $e) {
+            return false;
+        }
     }
 
 
@@ -1262,33 +1595,6 @@ class Payneteasy
     }
 
     /**
-     * Counts a request that may ask the gateway, per client address: FALSE when the
-     * address has made REQUEST_LIMIT such requests in REQUEST_WINDOW seconds. There
-     * is no limit per order: an outsider must not block the order's customer.
-     */
-    private function mayAskGateway(): bool
-    {
-        db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_request_limit ('
-            . 'address char(64) NOT NULL PRIMARY KEY, window_start int unsigned NOT NULL, hits int unsigned NOT NULL)');
-
-        $address = hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-        $now = time();
-        $old = $now - self::REQUEST_WINDOW;
-        // A new window starts when the previous one is over; otherwise the request is counted
-        db_query(
-            'INSERT INTO ?:payneteasy_request_limit (address, window_start, hits) VALUES (?s, ?i, 1)'
-            . ' ON DUPLICATE KEY UPDATE hits = IF(window_start < ?i, 1, hits + 1), window_start = IF(window_start < ?i, ?i, window_start)',
-            $address, $now, $old, $old, $now
-        );
-        // Old windows of other addresses are removed now and then
-        if (mt_rand(1, 100) === 1) {
-            db_query('DELETE FROM ?:payneteasy_request_limit WHERE window_start < ?i', $old);
-        }
-
-        return (int) db_get_field('SELECT hits FROM ?:payneteasy_request_limit WHERE address = ?s', $address) <= self::REQUEST_LIMIT;
-    }
-
-    /**
      * The customer message for a card sale whose result is not known.
      */
     private function unknownResultText(): string
@@ -1881,7 +2187,8 @@ class Payneteasy
                 'email' => $this->order_info['email'],
                 'timestamp' => $this->order_info['timestamp'],
                 'amount' => $amount,
-                'return_url' => $return_url,
+                // The return token is not written to the log
+                'return_url' => preg_replace('/([?&]rt=)[0-9a-f]+/', '$1***', $return_url),
             ]
         ]);
 
@@ -2004,7 +2311,7 @@ class Payneteasy
         if ($this->mode === 'return') {
             // The order page, not the placement routines: for an order that is not finished they
             // would show a placement error and send the customer to pay again
-            if ($this->isOrderOfCurrentCustomer()) {
+            if ($this->isResultOwner()) {
                 fn_set_notification('W', __('warning'), $this->unknownResultText());
             }
             fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
@@ -2047,9 +2354,12 @@ class Payneteasy
     {
         // The cart and the reason text belong to the customer of the order;
         // any other visitor gets a general message.
-        // The outcome of the payment is shown to the customer of the order only
+        // The outcome of the payment is shown to the customer of the order only (also one
+        // recognized by the return token); the cart is cleared only in the customer's session
         if ($this->isOrderOfCurrentCustomer()) {
             fn_clear_cart(Tygh::$app['session']['cart']);
+        }
+        if ($this->isOrderOfCurrentCustomer() || ($this->mode === 'return' && $this->isResultOwner())) {
             fn_set_notification('E', __('error'), htmlspecialchars($reason_text, ENT_QUOTES, 'UTF-8'));
         }
         fn_redirect(fn_url('', 'C', 'http'));
@@ -2325,11 +2635,20 @@ class Payneteasy
     /**
      * Generate and return the return URL for the payment.
      *
+     * The address names the order and carries its return token: the customer is recognized
+     * without the session (the gateway returns with a cross-site POST, and also after
+     * 3-D Secure to this address).
+     *
      * @return string The return URL for payment notification.
      */
     private function getReturnUrl(): string
     {
-        return fn_url('payment_notification.return?payment=payneteasy', 'C', 'current');
+        return fn_url(
+            'payment_notification.return?payment=payneteasy&merchant_order=' . (int) $this->order_id
+            . '&rt=' . self::returnToken($this->order_id, (string) ($this->processor_params['control_key'] ?? '')),
+            'C',
+            'current'
+        );
     }
 
 
@@ -2532,28 +2851,57 @@ class Payneteasy
 }
 
 
+// Result addresses: the kind of the request is found before the order is read. An outsider
+// gets the same answer for any order number, without a read of the order, a lock, a request
+// to the gateway or a write to the database. The card page has its own signed form token.
+$payneteasy_class = '';
+if (defined('PAYMENT_NOTIFICATION') && ($mode ?? '') !== 'card') {
+    $payneteasy_mode = in_array(($mode ?? ''), ['return', 'webhook'], true) ? $mode : '';
+    try {
+        if ($payneteasy_mode === 'return' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+            Payneteasy::redirectReturnPost();
+        }
+        $payneteasy_class = $payneteasy_mode !== '' ? Payneteasy::classifyResultRequest($payneteasy_mode) : Payneteasy::REQUEST_OTHER;
+    } catch (\Throwable $e) {
+        // The settings could not be read (the database): the gateway repeats its notification
+        if ($payneteasy_mode === 'webhook') {
+            http_response_code(503);
+            header('Retry-After: 60');
+            die('error');
+        }
+        $payneteasy_class = Payneteasy::REQUEST_OTHER;
+    }
+    if ($payneteasy_class === Payneteasy::REQUEST_OTHER) {
+        Payneteasy::answerOutsider($payneteasy_mode);
+    }
+}
+
 try {
     $paynet = new Payneteasy(
         $order_id ?? '',
         $order_info ?? [],
         $processor_data ?? [],
-        $mode ?? ''
+        $mode ?? '',
+        $payneteasy_class
     );
 } catch (\Throwable $e) {
     // Unknown order, an order of another payment method, missing settings:
     // the error is already logged. No server error page: the customer gets a
     // fixed text, a notification is answered 400.
-    if (!defined('PAYMENT_NOTIFICATION') || in_array(($mode ?? ''), ['return', 'card'], true)) {
+    // The return of a customer whose order cannot be used here (unknown order, another payment
+    // method, no settings): the same answer as to an outsider, nothing about the order. Any
+    // other failure (e.g. the database) of a customer return: the fixed text below, the
+    // payment may exist.
+    $payneteasy_invalid = $e instanceof PaynetException && !empty($e->getContext()['invalid_request']);
+    if (defined('PAYMENT_NOTIFICATION') && ($mode ?? '') === 'return' && $payneteasy_invalid) {
+        Payneteasy::answerOutsider('return');
+    }
+    if (!defined('PAYMENT_NOTIFICATION') || in_array(($mode ?? ''), ['card', 'return'], true)) {
         // Literal texts first: translations need the database, which may be the cause.
         // At checkout and on the card page the earlier attempts of the order could not be
-        // checked: a sale may exist.
-        if (!defined('PAYMENT_NOTIFICATION') || ($mode ?? '') === 'card') {
-            $payneteasy_name = 'payneteasy_payment_unknown';
-            $payneteasy_text = 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.';
-        } else {
-            $payneteasy_name = 'payneteasy_order_not_found';
-            $payneteasy_text = 'Order not found';
-        }
+        // checked: a sale may exist; a customer return could not be checked.
+        $payneteasy_name = 'payneteasy_payment_unknown';
+        $payneteasy_text = 'The result of your payment is not known yet. Please do not pay again: contact the store, which will check the payment.';
         try {
             $payneteasy_translated = (string) __($payneteasy_name);
             if ($payneteasy_translated !== '' && $payneteasy_translated !== $payneteasy_name && $payneteasy_translated !== '_' . $payneteasy_name) {
@@ -2569,7 +2917,7 @@ try {
     }
     // An identified invalid request (unknown order, an order of another payment method, no
     // settings) is answered 400; any other failure asks the gateway to repeat the notification
-    if ($e instanceof PaynetException && !empty($e->getContext()['invalid_request'])) {
+    if ($payneteasy_invalid) {
         http_response_code(400);
         die('error');
     }
