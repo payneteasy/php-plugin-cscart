@@ -2034,10 +2034,54 @@ class Payneteasy
             $this->noPriorSale = true;
             $this->card = $card;
             unset($card);
+            // Just before the sale: the sale makes the form invalid, so the order is given back
+            // once per form, and only with a card actually sent
+            $this->allowOrderToGuest();
             $this->sendForPayment();
         } finally {
             $this->card = null;
             db_get_field('SELECT RELEASE_LOCK(?s)', $lock_name);
+        }
+    }
+
+
+    /**
+     * Gives the guest of the card form the order again. The core keeps the orders of a guest in
+     * the session (auth.order_ids) and shows the order, and the page after payment, only to that
+     * session. Another request of the checkout page that ran during the placement of the order
+     * may write the session after it and remove the order from it: the guest would be asked to
+     * sign in after payment. The card form is signed for this order and is shown only to the
+     * customer who placed it, so a valid form sent with a card gives back what the placement
+     * gave. Only a guest order and a session without a signed-in customer are changed.
+     *
+     * @return void
+     */
+    private function allowOrderToGuest(): void
+    {
+        try {
+            $order_id = (int) $this->order_id;
+            if ($order_id <= 0 || !empty($this->order_info['user_id'])) {
+                return;
+            }
+            $session = Tygh::$app['session'];
+            if (!isset($session['auth']) || !is_array($session['auth']) || !empty($session['auth']['user_id'])) {
+                return;
+            }
+            $order_ids = $session['auth']['order_ids'] ?? [];
+            if (!is_array($order_ids)) {
+                $order_ids = [];
+            }
+            if (!in_array($order_id, array_map('intval', $order_ids), true)) {
+                $order_ids[] = $order_id;
+                $session['auth']['order_ids'] = $order_ids;
+                $this->logger->debug(__FUNCTION__ . ' > the order was given back to the guest session', [
+                    'order_id' => $this->order_id
+                ]);
+            }
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the order could not be given to the guest session: ' . $e->getMessage(), [
+                'order_id' => $this->order_id
+            ]);
         }
     }
 
