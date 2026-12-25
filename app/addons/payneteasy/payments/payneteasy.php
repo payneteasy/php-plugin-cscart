@@ -17,6 +17,19 @@ class Payneteasy
     /** TRUE when the attempts table has the columns of the time of the last status request and of a stored approval */
     private static $hasChecked = false;
 
+    /** TRUE when the attempts table has the columns of the form address, amount and currency of an attempt */
+    private static $hasForm = false;
+
+    // Seconds during which the payment form of a processing attempt is opened again instead of a new form
+    private const OPEN_FORM_SECONDS = 900;
+
+    // Seconds a request waits for another request of the same order that is making the payment
+    // form: enough for its status check and sale-form request, below a 60 s proxy timeout
+    private const FORM_LOCK_WAIT_SECONDS = 30;
+
+    /** Name of the lock held while the attempts are checked and a new payment form is made ('' when not held) */
+    private string $formLock = '';
+
     private string $order_id;
     private array $order_info;
     private array $processor_params;
@@ -1652,9 +1665,45 @@ class Payneteasy
         // cannot be checked, no new form is made either.
         if ($this->processor_params['payment_method'] == 'form') {
             $this->resolveLostSale();
+
+            // The payment opened twice at the same time (two tabs, a double click) must not make
+            // two forms the customer could both pay: the check of the attempts and the new form
+            // are made under a lock of the order. The second request waits for the first one and
+            // then, in the check below, finds its attempt and opens the same form again. Only a
+            // wait that ends without the lock gets the processing text.
+            $lock_name = $this->getOrderLockName() . '_form';
+            $lock_error = '';
+            try {
+                $locked = db_get_field('SELECT GET_LOCK(?s, ?i)', $lock_name, self::FORM_LOCK_WAIT_SECONDS);
+            } catch (\Throwable $e) {
+                $locked = null;
+                $lock_error = ' (' . get_class($e) . ')';
+            }
+            if (!is_numeric($locked)) {
+                // The lock could not be taken (GET_LOCK returned no number, e.g. NULL on an error, or
+                // the database layer threw, e.g. the query was stopped or user locks are not
+                // supported): the form is made without it, as before
+                $this->logger->error(__FUNCTION__ . ' > the lock of the payment form is not available, the form is made without it' . $lock_error . ': ', [
+                    'order_id' => $this->order_id
+                ]);
+            } elseif ((int) $locked !== 1) {
+                $this->logger->error(__FUNCTION__ . ' > another request of the order is still making the payment form, no new form: ', [
+                    'order_id' => $this->order_id
+                ]);
+                $this->priorSale = true;
+                $this->showPaymentInProgress();
+                return;
+            } else {
+                // The lock is released before every answer (a redirect ends the request) and once the
+                // new attempt is stored; it belongs to the database connection, so it is also released
+                // when the request ends in any other way
+                $this->formLock = $lock_name;
+            }
+
             try {
                 $prior = trim((string) ($this->getPaymentStatusData($this->order_id)['status'] ?? ''));
             } catch (\Throwable $e) {
+                $this->releaseFormLock();
                 $this->logger->error(__FUNCTION__ . ' > the payment status could not be checked, no new form: ' . $e->getMessage(), [
                     'order_id' => $this->order_id
                 ]);
@@ -1663,15 +1712,42 @@ class Payneteasy
                 return;
             }
             if ($prior === 'approved') {
+                $this->releaseFormLock();
                 $this->priorSale = true;
                 $this->changePaymentStatusLocked();
                 $this->routeByOrder();
                 return;
             }
             if ($prior === self::STATUS_UNKNOWN || $prior === 'refunded') {
+                $this->releaseFormLock();
                 // An earlier sale of this order has no known result, or was refunded: no new sale now
                 $this->unpleasantEnding($this->unknownResultText());
                 return;
+            }
+            if ($prior === 'processing') {
+                // A form still in progress: the customer goes to it again, or waits while it is
+                // recent; an older form may be replaced by a new one
+                try {
+                    $open_form = $this->getOpenForm();
+                } catch (\Throwable $e) {
+                    $this->logger->error(__FUNCTION__ . ' > the open payment form could not be read, no new form (' . get_class($e) . ')', [
+                        'order_id' => $this->order_id
+                    ]);
+                    $open_form = '';
+                }
+                if ($open_form !== null) {
+                    $this->releaseFormLock();
+                    $this->priorSale = true;
+                    if ($open_form !== '') {
+                        $this->logger->debug(__FUNCTION__ . ' > the payment form in progress is opened again: ', [
+                            'order_id' => $this->order_id
+                        ]);
+                        fn_create_payment_form($open_form, [], 'Payneteasy', true, 'GET');
+                        return;
+                    }
+                    $this->showPaymentInProgress();
+                    return;
+                }
             }
             // The earlier attempts are checked: none may be paid (a processing one still may)
             if ($prior !== 'processing') {
@@ -1681,6 +1757,8 @@ class Payneteasy
 
         try {
             $pay_url_response = $this->getPayUrl();
+            // The new attempt is stored (or the request was refused): the next request sees it
+            $this->releaseFormLock();
 
             // A refused request (validation error, wrong settings) starts no
             // payment: the order fails, there is nothing to wait for.
@@ -1750,6 +1828,7 @@ class Payneteasy
             }
 
         } catch (\Throwable $e) {
+            $this->releaseFormLock();
             // A card sale or a hosted form with a stored gateway id may be paid: a failed check of
             // its status (or of a note) does not fail the order, the result is not known yet
             if (($this->markerId > 0 || $this->attemptStored)
@@ -1785,6 +1864,93 @@ class Payneteasy
         }
         fn_set_notification('W', __('warning'), $this->checked_status === 'processing' ? $this->processingText() : $this->unknownResultText());
         fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+    }
+
+
+    /**
+     * The payment form of the order that is still in progress, after a check of the attempts that
+     * found the order processing (attempt_statuses and fresh_ids of that check). The newest
+     * processing attempt decides:
+     * - younger than OPEN_FORM_SECONDS, the newest attempt of the order, with a stored https form
+     *   address and the amount and currency of the order now: its address (opened again);
+     * - younger than OPEN_FORM_SECONDS otherwise (no stored address, e.g. an attempt of an earlier
+     *   version, or another amount or currency): '' (the customer waits, no new form);
+     * - older, without a time (an attempt of an earlier version), or none: null (a new form may
+     *   be made, as before).
+     *
+     * @return string|null
+     */
+    private function getOpenForm(): ?string
+    {
+        $this->ensurePaymentsTable();
+        if (!self::$hasCreated || !self::$hasForm) {
+            // Without the columns the forms are made as before
+            return null;
+        }
+
+        $rows = db_get_array(
+            'SELECT id, paynet_order_id, created, redirect_url, amount, currency FROM ?:payneteasy_payments WHERE merchant_order_id = ?i ORDER BY id DESC',
+            $this->order_id
+        );
+        $newest = true;
+        foreach ($rows ?: [] as $row) {
+            $paynet_order_id = (string) $row['paynet_order_id'];
+            // Processing as the gateway reported it in this check (a stored result is never processing)
+            if (($this->attempt_statuses[$paynet_order_id] ?? '') !== 'processing' || !in_array($paynet_order_id, $this->fresh_ids, true)) {
+                $newest = false;
+                continue;
+            }
+            $created = (int) $row['created'];
+            if ($created <= 0 || time() - $created >= self::OPEN_FORM_SECONDS) {
+                return null;
+            }
+            $url = trim((string) $row['redirect_url']);
+            if ($newest && strncasecmp($url, 'https://', 8) === 0
+                && (string) $row['amount'] === $this->getAmount()
+                && strtoupper((string) $row['currency']) === strtoupper($this->getCurrency())) {
+                return $url;
+            }
+
+            return '';
+        }
+
+        return null;
+    }
+
+
+    /**
+     * The customer of an order whose payment is in progress: the order page with the processing
+     * text, no new form. The cart is kept.
+     *
+     * @return void
+     */
+    private function showPaymentInProgress(): void
+    {
+        fn_set_notification('W', __('warning'), $this->processingText());
+        fn_redirect(fn_url('orders.details?order_id=' . (int) $this->order_id, 'C', 'current'));
+    }
+
+
+    /**
+     * Releases the lock of the check of the attempts and the new payment form, when it is held.
+     *
+     * @return void
+     */
+    private function releaseFormLock(): void
+    {
+        if ($this->formLock === '') {
+            return;
+        }
+        $lock_name = $this->formLock;
+        $this->formLock = '';
+        try {
+            db_get_field('SELECT RELEASE_LOCK(?s)', $lock_name);
+        } catch (\Throwable $e) {
+            // The lock belongs to the database connection: it ends with the request
+            $this->logger->error(__FUNCTION__ . ' > the lock of the payment form was not released (' . get_class($e) . ')', [
+                'order_id' => $this->order_id
+            ]);
+        }
     }
 
 
@@ -2268,10 +2434,24 @@ class Payneteasy
                 $stored = (bool) db_get_field('SELECT id FROM ?:payneteasy_payments WHERE id = ?i AND paynet_order_id = ?s', $this->markerId, $paynet_order_id);
             }
             if (!$stored) {
-                db_query('INSERT INTO ?:payneteasy_payments ?e', [
+                $row = [
                     'paynet_order_id' => $paynet_order_id,
                     'merchant_order_id' => (int)$this->order_id,
-                ]);
+                ];
+                // A form attempt keeps its time, form address (https only), amount and currency:
+                // while it is in progress the same form is opened again
+                if ($this->processor_params['payment_method'] == 'form') {
+                    if (self::$hasCreated) {
+                        $row['created'] = time();
+                    }
+                    if (self::$hasForm) {
+                        $form_url = trim((string) ($response['redirect-url'] ?? ''));
+                        $row['redirect_url'] = strncasecmp($form_url, 'https://', 8) === 0 && strlen($form_url) <= 1024 ? $form_url : '';
+                        $row['amount'] = $amount;
+                        $row['currency'] = $this->getCurrency();
+                    }
+                }
+                db_query('INSERT INTO ?:payneteasy_payments ?e', $row);
             }
             $this->attemptStored = true;
         }
@@ -2591,6 +2771,26 @@ class Payneteasy
         } catch (\Throwable $e) {
             self::$hasChecked = false;
             $this->logger->error(__FUNCTION__ . ' > the column of the check time was not added (' . get_class($e) . ')');
+        }
+
+        // The payment form address, amount and currency of a form attempt: a form still in progress
+        // is opened again. Without the columns a new form is made as before.
+        try {
+            if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'redirect_url'")) {
+                db_query('ALTER TABLE ?:payneteasy_payments ADD redirect_url varchar(1024) NOT NULL DEFAULT \'\'');
+            }
+            if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'amount'")) {
+                db_query('ALTER TABLE ?:payneteasy_payments ADD amount varchar(32) NOT NULL DEFAULT \'\'');
+            }
+            if (!db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'currency'")) {
+                db_query('ALTER TABLE ?:payneteasy_payments ADD currency varchar(8) NOT NULL DEFAULT \'\'');
+            }
+            self::$hasForm = db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'redirect_url'")
+                && db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'amount'")
+                && db_get_row("SHOW COLUMNS FROM ?:payneteasy_payments LIKE 'currency'");
+        } catch (\Throwable $e) {
+            self::$hasForm = false;
+            $this->logger->error(__FUNCTION__ . ' > the columns of the payment form were not added (' . get_class($e) . ')');
         }
     }
 

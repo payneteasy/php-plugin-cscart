@@ -62,7 +62,7 @@ function fn_payneteasy_install()
         db_query('UPDATE ?:payment_processors SET ?u WHERE processor_id = ?i', $processor_data, $processor_id);
     }
 
-    db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, final_status varchar(16) DEFAULT NULL, created int unsigned NOT NULL DEFAULT 0, checked int unsigned NOT NULL DEFAULT 0, final_amount varchar(32) NOT NULL DEFAULT \'\', INDEX merchant_order_id (merchant_order_id))');
+    db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_payments (id int unsigned NOT NULL AUTO_INCREMENT PRIMARY KEY, paynet_order_id bigint unsigned NOT NULL, merchant_order_id int NOT NULL, final_status varchar(16) DEFAULT NULL, created int unsigned NOT NULL DEFAULT 0, checked int unsigned NOT NULL DEFAULT 0, final_amount varchar(32) NOT NULL DEFAULT \'\', redirect_url varchar(1024) NOT NULL DEFAULT \'\', amount varchar(32) NOT NULL DEFAULT \'\', currency varchar(8) NOT NULL DEFAULT \'\', INDEX merchant_order_id (merchant_order_id))');
 
     // The time of the last status request per order (customer requests) and of each signed notification
     db_query('CREATE TABLE IF NOT EXISTS ?:payneteasy_status_window (wkey varchar(64) NOT NULL PRIMARY KEY, asked bigint unsigned NOT NULL)');
